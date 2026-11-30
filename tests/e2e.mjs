@@ -12,7 +12,12 @@ const server = http.createServer(async (req, res) => {
 }).listen(8799, '127.0.0.1');
 
 const env = { ...process.env, NO_PROXY: 'localhost,127.0.0.1', no_proxy: 'localhost,127.0.0.1', WRANGLER_SEND_METRICS: 'false', CI: '1' };
-const dev = spawn('npx', ['wrangler', 'dev', '--port', '8787', '--ip', '127.0.0.1', '--test-scheduled', '--local', '--persist-to', '/tmp/e2e-kv-' + Date.now()], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+// ค่าทดสอบทั้งหมดส่งผ่าน --var จึงไม่ต้องมีไฟล์ .dev.vars และไม่ใช้ความลับจริง
+const VARS = {
+  DEYE_APP_ID: 'e2e-app', DEYE_APP_SECRET: 'e2e-secret', DEYE_EMAIL: 'e2e@example.com', DEYE_PASSWORD: 'e2e-deye', APP_PASSWORD: 'e2e-password',
+  DEYE_BASE_URL: 'http://127.0.0.1:8799/v1.0', OPEN_METEO_URL: 'http://127.0.0.1:8799/v1/forecast', OPEN_METEO_PREV_URL: 'http://127.0.0.1:8799/prev/v1/forecast', POLL_MS: '150',
+};
+const dev = spawn('npx', ['wrangler', 'dev', '--port', '8787', '--ip', '127.0.0.1', '--test-scheduled', '--local', '--persist-to', '/tmp/e2e-kv-' + Date.now(), ...Object.entries(VARS).flatMap(([k, v]) => ['--var', `${k}:${v}`])], { env, stdio: ['ignore', 'pipe', 'pipe'] });
 let out = ''; dev.stdout.on('data', (d) => out += d); dev.stderr.on('data', (d) => out += d);
 const finish = (code) => { dev.kill('SIGTERM'); server.close(); setTimeout(() => process.exit(code), 500); };
 for (let i = 0; i < 90; i++) { try { const r = await fetch('http://127.0.0.1:8787/'); if (r.status) break; } catch {} await new Promise((r) => setTimeout(r, 1000)); if (i === 89) { console.log(out); finish(1); } }

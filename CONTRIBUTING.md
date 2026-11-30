@@ -17,9 +17,9 @@ node --test tests/worker.test.mjs
 
 ```bash
 npm install
-cp .dev.vars.example .dev.vars   # ใส่ค่าของคุณเอง
+cp .dev.vars.example .dev.vars   # ใส่ค่าของคุณเอง (ใช้กับ npm run dev เท่านั้น)
 npm run dev                      # เปิด http://localhost:8787
-npm run e2e                      # ต้องมี Chrome หรือ Chromium ในเครื่อง
+npm run e2e                      # ใช้ค่าทดสอบเอง ไม่ต้องมี .dev.vars แต่ต้องมี Chrome หรือ Chromium
 ```
 
 หน้าตัวอย่างที่ไม่ต้องต่อ Inverter อยู่ที่ `dist/demo.html` หลังรัน `node build.mjs`
