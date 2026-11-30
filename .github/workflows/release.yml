@@ -1,0 +1,22 @@
+name: release
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node build.mjs
+      - run: node --test tests/worker.test.mjs
+      - name: อัปโหลด worker.js ล่าสุด
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view latest >/dev/null 2>&1 || gh release create latest --title "worker.js ล่าสุด" --notes "ไฟล์ worker.js พร้อมวางใน Cloudflare สร้างอัตโนมัติจากโค้ดล่าสุดทุกครั้งที่มีการอัปเดต วิธีติดตั้งดูที่ docs/SETUP.th.md"
+          gh release upload latest dist/worker.js --clobber

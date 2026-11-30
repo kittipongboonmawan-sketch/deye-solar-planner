@@ -33,7 +33,7 @@
 
 ## ติดตั้ง
 
-ดู [คู่มือติดตั้ง](docs/SETUP.th.md) สิ่งที่ต้องมี:
+ดู [คู่มือติดตั้ง](docs/SETUP.th.md) และดาวน์โหลดไฟล์ [`worker.js` ล่าสุด](https://github.com/kittipongboonmawan-sketch/deye-solar-planner/releases/latest/download/worker.js) สิ่งที่ต้องมี:
 
 - บัญชี Cloudflare (ฟรี)
 - App ID และ App Secret จาก [Deye Cloud Developer Portal](https://developer.deyecloud.com)
