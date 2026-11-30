@@ -1,0 +1,12 @@
+name = "deye-solar-planner"
+main = "dist/worker.js"
+compatibility_date = "2026-09-01"
+
+[triggers]
+# เวลา UTC: 14:30 = 21:30 น. และ 22:00 = 05:00 น. เวลาไทย
+crons = ["30 14 * * *", "0 22 * * *"]
+
+[[kv_namespaces]]
+binding = "KV"
+# สร้างด้วย: npx wrangler kv namespace create KV แล้วนำ id มาใส่ตรงนี้
+id = "PUT_YOUR_KV_NAMESPACE_ID_HERE"

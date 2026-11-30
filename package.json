@@ -1,0 +1,20 @@
+{
+  "name": "deye-solar-planner",
+  "version": "1.0.0",
+  "description": "Weather-aware battery charge planner for Deye hybrid inverters on Thai TOU tariffs (Cloudflare Workers)",
+  "type": "module",
+  "private": true,
+  "license": "MIT",
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node build.mjs && node --test tests/worker.test.mjs",
+    "e2e": "node build.mjs && node tests/e2e.mjs",
+    "dev": "node build.mjs && wrangler dev",
+    "deploy": "node build.mjs && wrangler deploy"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.65.1",
+    "wrangler": "^4.164.0"
+  },
+  "engines": { "node": ">=20" }
+}

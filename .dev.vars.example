@@ -1,0 +1,8 @@
+# คัดลอกเป็น .dev.vars สำหรับรันในเครื่อง (ห้าม commit ไฟล์ .dev.vars)
+DEYE_APP_ID=
+DEYE_APP_SECRET=
+DEYE_EMAIL=
+DEYE_PASSWORD=
+APP_PASSWORD=
+TELEGRAM_BOT_TOKEN=
+TELEGRAM_CHAT_ID=
