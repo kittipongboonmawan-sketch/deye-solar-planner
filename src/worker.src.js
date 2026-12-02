@@ -299,9 +299,17 @@ function runMessage(entry) {
   return `${head} สำหรับ ${d}${pv}`;
 }
 
-// รอบลองใหม่ 23:30 ทำเฉพาะเมื่อแผนของพรุ่งนี้ยังตั้งไม่สำเร็จ
-async function needsRetry(env, date) {
-  const last = ((await env.KV.get('log', 'json')) || []).find((l) => l.date === date && l.trigger !== 'morning');
+// ช่วงของแผน: ช่วงค่ำ (21:30 จนถึงตี 4) ตั้งเป้าของคืนนี้ ช่วงเช้า (05:00–09:00) ปรับเป้าก่อนหมด Off-Peak
+const phaseOf = (trigger, nowMs) => (trigger === 'morning' || trigger === 'evening' ? trigger
+  : (localHour(nowMs) >= 5 && localHour(nowMs) < 9 ? 'morning' : 'evening'));
+const entryPhase = (l) => l.phase || (l.trigger === 'morning' ? 'morning' : 'evening');
+const phaseEntry = (log, date, phase) => (log || []).find((l) => l.date === date && entryPhase(l) === phase) || null;
+const alertKey = (date, phase) => `warn:fail:${date}:${phase}`;
+
+// รอบลองใหม่ (ทุก 15 นาที) ทำเฉพาะเมื่อช่วงนี้ยังตั้งค่าไม่สำเร็จ และไม่มีคำสั่งอื่นกำลังทำงาน
+async function needsRetry(env, date, phase) {
+  if (await env.KV.get('lock')) return false;
+  const last = phaseEntry(await env.KV.get('log', 'json'), date, phase);
   return !last || last.status === 'failed';
 }
 
@@ -312,32 +320,29 @@ async function lastKnownTarget(env, target, cfg) {
   return prepareTou(t.items, target, cfg).current;
 }
 
-const NEXT_TRY = { evening: 'ระบบจะลองใหม่เองเวลา 23:30 น.', retry: 'ระบบจะลองอีกครั้งรอบ 05:00 น. หรือกด "ใช้แผนนี้" ในแอป' };
+const NEXT_TRY = {
+  evening: 'ระบบจะลองใหม่เองทุก 15 นาทีจนสำเร็จ ไม่ต้องทำอะไร สำเร็จแล้วจะแจ้งอีกครั้ง',
+  morning: 'ระบบจะลองใหม่เองทุก 15 นาทีตั้งแต่ 06:00 น. จนสำเร็จ ไม่ต้องทำอะไร สำเร็จแล้วจะแจ้งอีกครั้ง',
+};
 
-function failureMessage(entry, trigger, known) {
-  const next = NEXT_TRY[trigger] ? '\n' + NEXT_TRY[trigger] : '';
-  if (!isDeviceMissing(entry.msg)) return `Deye: ตั้งค่าไม่สำเร็จ ค่าเดิมใน Inverter ยังคงอยู่\n${entry.msg}${next}`;
+function failureMessage(entry, phase, known, manual) {
+  const next = manual ? '' : '\n' + NEXT_TRY[phase];
   const now = typeof known === 'number' ? `\nค่าใน Inverter ตอนนี้ ${known}% แผนคือ ${entry.target}%` : '';
-  return `Deye: ส่งคำสั่งถึง Inverter ไม่ได้ชั่วคราว (Deye Cloud ตอบ device not found) ค่าเดิมใน Inverter ยังคงอยู่${now}${next}`;
-}
-
-async function deviceStreakWarning(env) {
-  const log = (await env.KV.get('log', 'json')) || [];
-  const auto = log.filter((l) => l.trigger !== 'manual');
-  let n = 0;
-  while (n < auto.length && auto[n].status === 'failed' && isDeviceMissing(auto[n].msg)) n++;
-  if (n < 3 || (await env.KV.get('warn:device'))) return;
-  await env.KV.put('warn:device', '1', { expirationTtl: 3 * 86400 });
-  await notify(env, `Deye: Deye Cloud ส่งคำสั่งถึง Inverter ไม่ได้ ${n} รอบติดกัน ค่าใน Inverter ยังตรงกับแผน จึงยังไม่กระทบค่าไฟ แต่ถ้าแผนเปลี่ยนระบบจะปรับไม่ได้ ลองเปิดแอป Deye Cloud ดูว่า Inverter ออนไลน์ หรือปิดเปิด Logger`);
+  const head = isDeviceMissing(entry.msg)
+    ? 'Deye: ส่งคำสั่งถึง Inverter ไม่ได้ชั่วคราว (Deye Cloud ตอบ device not found) ค่าเดิมใน Inverter ยังคงอยู่'
+    : `Deye: ตั้งค่าไม่สำเร็จ ค่าเดิมใน Inverter ยังคงอยู่\n${entry.msg}`;
+  return head + now + next;
 }
 
 async function run(env, { trigger, manualTarget, nowMs = Date.now(), quiet = false }) {
   const manual = trigger === 'manual';
+  const retry = trigger === 'retry';
   const date = planDate(nowMs);
-  const entry = { trigger, date, status: 'failed' };
+  const phase = phaseOf(trigger, nowMs);
+  const entry = { trigger, phase, date, status: 'failed' };
   let cfg = null;
   try {
-    if (trigger === 'retry' && !(await needsRetry(env, date))) return { trigger, date, status: 'skipped' };
+    if (retry && !(await needsRetry(env, date, phase))) return { trigger, phase, date, status: 'skipped' };
     cfg = await loadConfig(env);
     const reminder = trigger === 'evening' ? ftReminder(localDate(nowMs), cfg.ft) : null;
     if (reminder) await notify(env, reminder);
@@ -391,7 +396,7 @@ async function run(env, { trigger, manualTarget, nowMs = Date.now(), quiet = fal
     await withLock(env, async () => {
       const current = await deye.readTou();
       let prep = prepareTou(current, target, cfg);
-      if (trigger === 'morning' && !(override && override.date === date)) {
+      if (phase === 'morning' && !manual && !(override && override.date === date)) {
         const t = morningTarget(target, prep.current, live ? live.soc : null, cfg);
         prep = prepareTou(current, t, cfg);
       }
@@ -401,12 +406,14 @@ async function run(env, { trigger, manualTarget, nowMs = Date.now(), quiet = fal
       await deye.writeTou(prep.items);
       entry.status = 'applied';
     });
+    const before = retry ? phaseEntry(await env.KV.get('log', 'json'), date, phase) : null;
+    if (before && before.status === 'failed') entry.attempts = (before.attempts || 1) + 1;
     await addLog(env, entry);
-    const alerted = await env.KV.get('warn:pending');
-    if (alerted) await env.KV.delete('warn:pending');
-    // รอบลองใหม่แจ้งเฉพาะเมื่อมีการเปลี่ยนค่า หรือเคยแจ้งว่าไม่สำเร็จไว้
-    const say = trigger !== 'retry' || entry.status === 'applied' || alerted;
-    if (!quiet && say) await notify(env, 'Deye: ' + (trigger === 'retry' ? 'ลองใหม่สำเร็จ ' : '') + runMessage(entry));
+    const alerted = await env.KV.get(alertKey(date, phase));
+    if (alerted) await env.KV.delete(alertKey(date, phase));
+    // รอบลองใหม่แจ้งเฉพาะเมื่อเปลี่ยนค่า หรือเคยแจ้งว่าไม่สำเร็จไว้
+    const say = !retry || entry.status === 'applied' || alerted;
+    if (!quiet && say) await notify(env, 'Deye: ' + (retry || alerted ? 'ลองใหม่สำเร็จ ' : '') + runMessage(entry));
     return entry;
   } catch (e) {
     entry.status = 'failed';
@@ -414,19 +421,48 @@ async function run(env, { trigger, manualTarget, nowMs = Date.now(), quiet = fal
     if (e && e.code) entry.code = String(e.code);
     let known = null;
     if (cfg && typeof entry.target === 'number') known = await lastKnownTarget(env, entry.target, cfg).catch(() => null);
-    // Inverter ติดต่อไม่ได้ชั่วคราว แต่ค่าที่อ่านได้ล่าสุดตรงกับแผนอยู่แล้ว: ไม่กระทบค่าไฟ จึงไม่ปลุกผู้ใช้
-    const harmless = !manual && isDeviceMissing(entry.msg) && known === entry.target;
+    // ตั้งค่าไม่ได้ แต่ค่าที่อ่านจาก Inverter ล่าสุดตรงกับแผนอยู่แล้ว: ไม่กระทบค่าไฟ จึงไม่ปลุกผู้ใช้
+    const harmless = !manual && known === entry.target;
     if (harmless) entry.note = 'ค่าใน Inverter ตรงกับแผนอยู่แล้ว ไม่กระทบค่าไฟ';
-    if (!quiet && !harmless) {
-      await notify(env, failureMessage(entry, trigger, known));
-      if (!manual) await env.KV.put('warn:pending', '1', { expirationTtl: 86400 });
+    // รอบลองใหม่ที่ยังไม่สำเร็จ: นับจำนวนครั้งในรายการเดิม ไม่เพิ่มรายการใหม่
+    const log = (await env.KV.get('log', 'json').catch(() => null)) || [];
+    const prev = retry ? phaseEntry(log, date, phase) : null;
+    let attempts = 1;
+    if (prev && prev.status === 'failed') {
+      attempts = (prev.attempts || 1) + 1;
+      Object.assign(prev, { attempts, lastTry: nowMs, msg: entry.msg, code: entry.code, target: entry.target ?? prev.target });
+      if (harmless) prev.note = entry.note; else delete prev.note;
+      await env.KV.put('log', JSON.stringify(log)).catch(() => {});
+    } else {
+      await addLog(env, entry).catch(() => {});
     }
-    await addLog(env, entry).catch(() => {});
-    // ติดต่อไม่ได้ติดกันหลายรอบแม้ไม่กระทบค่าไฟ ให้รู้ไว้ ไม่เกิน 1 ครั้งใน 3 วัน
-    if (!quiet && harmless) await deviceStreakWarning(env).catch(() => {});
+    entry.attempts = attempts;
+    if (!quiet) await failureAlerts(env, { entry, phase, date, known, harmless, manual, attempts, nowMs }).catch(() => {});
     return entry;
   }
 }
+
+// แจ้งเตือนเมื่อไม่สำเร็จ: กระทบค่าไฟแจ้งทันทีครั้งเดียวต่อช่วง, ไม่กระทบค่าไฟแจ้งเมื่อลองแล้วเกิน 1 ชั่วโมง
+async function failureAlerts(env, { entry, phase, date, known, harmless, manual, attempts, nowMs }) {
+  if (manual) return void (await notify(env, failureMessage(entry, phase, known, true)));
+  const key = alertKey(date, phase);
+  if (!harmless) {
+    if (!(await env.KV.get(key).catch(() => null))) {
+      await env.KV.put(key, '1', { expirationTtl: 86400 }).catch(() => {});
+      await notify(env, failureMessage(entry, phase, known, false));
+    } else if (phase === 'morning' && localHour(nowMs) === 8 && Number(bangkokNow(nowMs).slice(14, 16)) >= 45) {
+      await notify(env, `Deye: ยังตั้งค่าไม่สำเร็จ และกำลังจะหมดช่วง Off-Peak ระบบหยุดลองแล้ว\n${entry.msg}\nลองปิดเปิด Logger หรือเช็กในแอป Deye Cloud ว่า Inverter ออนไลน์`);
+    }
+    return;
+  }
+  if (attempts >= 4 && !(await env.KV.get('warn:device'))) {
+    await env.KV.put('warn:device', '1', { expirationTtl: 3 * 86400 });
+    await notify(env, `Deye: ตั้งค่าไม่สำเร็จมาประมาณ 1 ชั่วโมงแล้ว (${entry.msg}) แต่ค่าใน Inverter ${known}% ตรงกับแผนอยู่แล้ว จึงไม่กระทบค่าไฟ ระบบยังลองต่อทุก 15 นาที ถ้าเป็นบ่อยลองปิดเปิด Logger`);
+  }
+}
+
+// Cron: 21:30 ตั้งเป้าคืนนี้, 05:00 ปรับรอบเช้า, ทุก 15 นาทีช่วงกลางคืนและเช้าเป็นรอบลองใหม่ (ทำงานเฉพาะเมื่อยังไม่สำเร็จ)
+const CRON_TRIGGER = { '30 14 * * *': 'evening', '0 22 * * *': 'morning' };
 
 // เวลารอบอัตโนมัติถัดไป (21:30 และ 05:00 เวลาไทย)
 function nextRunAt(nowMs) {
@@ -823,7 +859,8 @@ export default {
   async scheduled(event, env, ctx) {
     const nowMs = event.scheduledTime || Date.now();
     const h = localHour(nowMs);
-    ctx.waitUntil(run(env, { trigger: h < 9 ? 'morning' : h === 23 ? 'retry' : 'evening', nowMs })
+    const trigger = CRON_TRIGGER[event.cron] || (h === 21 ? 'evening' : h === 5 ? 'morning' : 'retry');
+    ctx.waitUntil(run(env, { trigger, nowMs })
       .catch((e) => notify(env, `Deye: ระบบขัดข้องระหว่างรอบอัตโนมัติ ค่าใน Inverter อาจยังไม่ถูกปรับ\n${String(e.message || e).slice(0, 200)}`)));
   },
 

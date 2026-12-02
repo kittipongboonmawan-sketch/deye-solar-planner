@@ -104,7 +104,7 @@ check('เปิดโหมดอัตโนมัติ', true);
 
 // รอบอัตโนมัติบน runtime จริง
 const before = mock.writes.length; mock.tou = defaultTou(55);
-const sch = await fetch('http://127.0.0.1:8787/__scheduled?cron=0+22+*+*+*'); await new Promise((r) => setTimeout(r, 6000));
+const sch = await fetch('http://127.0.0.1:8787/__scheduled?cron=30+14+*+*+*'); await new Promise((r) => setTimeout(r, 6000));
 check('Cron ทำงานบน workerd', sch.status === 200 && mock.calls.filter((x) => x === '/strategy/dynamicControl/read').length >= 2, `writes ${before}→${mock.writes.length}`);
 
 check('ไม่มี error ในเบราว์เซอร์', errs.filter((e) => !/401/.test(e)).length === 0, errs.join(' | ').slice(0, 400));

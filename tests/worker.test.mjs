@@ -660,7 +660,7 @@ test('ติดต่อ Inverter ไม่ได้และค่าเดิ�
   assert.equal(mock.telegram.length, 1);
   assert.match(mock.telegram[0], /ส่งคำสั่งถึง Inverter ไม่ได้ชั่วคราว/);
   assert.match(mock.telegram[0], /ตอนนี้ 75% แผนคือ 30%/);
-  assert.match(mock.telegram[0], /23:30/);
+  assert.match(mock.telegram[0], /ทุก 15 นาทีจนสำเร็จ/);
 });
 
 test('รอบ 23:30: ลองใหม่เมื่อรอบ 21:30 ไม่สำเร็จ แจ้งว่าสำเร็จ แล้วรอบซ้ำถูกข้าม', async () => {
@@ -689,16 +689,92 @@ test('รอบ 23:30: รอบ 21:30 สำเร็จแล้ว ไม่�
   assert.equal(r.status, 'skipped'); assert.equal(mock.calls.length, calls); assert.equal(mock.telegram.length, n);
 });
 
-test('ติดต่อไม่ได้ 3 รอบติดกันแม้ไม่กระทบค่าไฟ: แจ้งครั้งเดียว', async () => {
+const at = (iso) => Date.parse(iso);
+const sched = async (env, scheduledTime, cron) => { let p; await worker.scheduled({ scheduledTime, cron }, env, { waitUntil: (x) => { p = x; } }); return p; };
+
+test('ไม่กระทบค่าไฟแต่ลองไม่สำเร็จเกิน 1 ชั่วโมง: แจ้งครั้งเดียว และรวมเป็นรายการเดียวในประวัติ', async () => {
   const { mock, env } = await setup({ k: 0.95, deviceMissing: 999, tou: defaultTou(30) });
   await env.KV.put('deye:tou', JSON.stringify({ items: defaultTou(30), at: 1 }));
   await T.run(env, { trigger: 'evening', nowMs: EVENING });
-  await T.run(env, { trigger: 'retry', nowMs: RETRY });
+  await T.run(env, { trigger: 'retry', nowMs: at('2026-11-19T15:00:00Z') });
+  await T.run(env, { trigger: 'retry', nowMs: at('2026-11-19T15:15:00Z') });
   assert.deepEqual(mock.telegram, []);
+  const e = await T.run(env, { trigger: 'retry', nowMs: at('2026-11-19T15:30:00Z') });
+  assert.equal(e.attempts, 4);
+  assert.equal(mock.telegram.length, 1); assert.match(mock.telegram[0], /1 ชั่วโมง.*ไม่กระทบค่าไฟ/s);
+  await T.run(env, { trigger: 'retry', nowMs: at('2026-11-19T15:45:00Z') });
+  assert.equal(mock.telegram.length, 1);
+  const log = await env.KV.get('log', 'json');
+  assert.equal(log.length, 1); assert.equal(log[0].attempts, 5); assert.equal(log[0].status, 'failed');
+});
+
+test('กระทบค่าไฟ: แจ้งครั้งแรกครั้งเดียว ลองทุก 15 นาทีเงียบ ๆ แล้วแจ้งเมื่อสำเร็จ', async () => {
+  const { mock, env } = await setup({ k: 0.95, deviceMissing: 999 });
+  await env.KV.put('deye:tou', JSON.stringify({ items: defaultTou(75), at: 1 }));
+  await T.run(env, { trigger: 'evening', nowMs: EVENING });
+  assert.equal(mock.telegram.length, 1);
+  for (const t of ['15:00', '15:15', '15:30']) assert.equal((await sched(env, at(`2026-11-19T${t}:00Z`), '*/15 15-20,23,0,1 * * *')).status, 'failed');
+  assert.equal(mock.telegram.length, 1);
+  assert.equal((await env.KV.get('log', 'json')).length, 1);
+  mock.deviceMissing = 0;
+  const ok = await sched(env, at('2026-11-19T15:45:00Z'), '*/15 15-20,23,0,1 * * *');
+  assert.equal(ok.status, 'applied', ok.msg); assert.equal(ok.attempts, 5);
+  assert.equal(mock.telegram.length, 2); assert.match(mock.telegram[1], /ลองใหม่สำเร็จ/);
+  const skip = await sched(env, at('2026-11-19T16:00:00Z'), '*/15 15-20,23,0,1 * * *');
+  assert.equal(skip.status, 'skipped'); assert.equal(mock.telegram.length, 2);
+});
+
+test('รอบลองใหม่: ข้ามเมื่อมีคำสั่งอื่นกำลังทำงาน ไม่แจ้งเตือนผิด ๆ', async () => {
+  const { mock, env } = await setup({ k: 0.95 });
+  await env.KV.put('lock', '1');
+  const r = await T.run(env, { trigger: 'retry', nowMs: at('2026-11-19T15:00:00Z') });
+  assert.equal(r.status, 'skipped'); assert.deepEqual(mock.telegram, []); assert.equal(mock.calls.length, 0);
+});
+
+test('รอบ 21:30 ไม่ได้ทำงานเลย: รอบลองใหม่ 22:00 วางแผนแทน', async () => {
+  const { mock, env } = await setup({ k: 0.08 }, { mode: 'auto', dayLoadKw: 1.5, eveningLoadKw: 2.5 });
+  const r = await sched(env, at('2026-11-19T15:00:00Z'), '*/15 15-20,23,0,1 * * *');
+  assert.equal(r.trigger, 'retry'); assert.equal(r.status, 'applied', r.msg); assert.equal(mock.writes.length, 1);
+});
+
+test('พยากรณ์ล่มตอน 21:30: แจ้งครั้งเดียว แล้วรอบลองใหม่ตั้งค่าให้เมื่อกลับมา', async () => {
+  const { mock, env } = await setup({ k: 0.08, forecastFail: true }, { mode: 'auto', dayLoadKw: 1.5, eveningLoadKw: 2.5 });
+  const e = await T.run(env, { trigger: 'evening', nowMs: EVENING });
+  assert.equal(e.status, 'failed'); assert.equal(mock.writes.length, 0);
+  assert.equal(mock.telegram.filter((m) => /ไม่สำเร็จ/.test(m)).length, 1);
+  await T.run(env, { trigger: 'retry', nowMs: at('2026-11-19T15:00:00Z') });
+  assert.equal(mock.telegram.filter((m) => /ไม่สำเร็จ/.test(m)).length, 1);
+  mock.forecastFail = false;
+  const ok = await T.run(env, { trigger: 'retry', nowMs: at('2026-11-19T15:15:00Z') });
+  assert.equal(ok.status, 'applied', ok.msg); assert.match(mock.telegram.at(-1), /ลองใหม่สำเร็จ/);
+});
+
+test('รอบเช้าไม่สำเร็จ: บอกว่าจะลองตั้งแต่ 06:00, ลองแล้วสำเร็จแจ้ง, ถึง 08:45 ยังไม่ได้แจ้งว่าหยุดลอง', async () => {
+  const { mock, env } = await setup({ k: 0.95, deviceMissing: 999 });
+  await env.KV.put('deye:tou', JSON.stringify({ items: defaultTou(75), at: 1 }));
+  const m = await sched(env, MORNING, '0 22 * * *');
+  assert.equal(m.trigger, 'morning'); assert.equal(m.phase, 'morning'); assert.equal(m.status, 'failed');
+  assert.match(mock.telegram.at(-1), /06:00/);
+  const n = mock.telegram.length;
+  const r1 = await sched(env, at('2026-11-19T23:00:00Z'), '*/15 15-20,23,0,1 * * *');
+  assert.equal(r1.phase, 'morning'); assert.equal(r1.status, 'failed'); assert.equal(mock.telegram.length, n);
+  const last = await sched(env, at('2026-11-20T01:45:00Z'), '*/15 15-20,23,0,1 * * *');
+  assert.equal(last.status, 'failed'); assert.equal(mock.telegram.length, n + 1); assert.match(mock.telegram.at(-1), /หยุดลอง/);
+});
+
+test('รอบลองใหม่ช่วงเช้า: แก้สำเร็จแล้วแจ้ง และไม่ไปยุ่งกับช่วงค่ำที่สำเร็จแล้ว', async () => {
+  const { mock, env } = await setup({ k: 0.95 });
+  await T.run(env, { trigger: 'evening', nowMs: EVENING });
+  mock.deviceMissing = 999;
+  await env.KV.put('deye:tou', JSON.stringify({ items: defaultTou(75), at: 1 }));
+  mock.tou = defaultTou(75);
   await T.run(env, { trigger: 'morning', nowMs: MORNING });
-  assert.equal(mock.telegram.filter((m) => /3 รอบติดกัน/.test(m)).length, 1, JSON.stringify(mock.telegram));
-  await T.run(env, { trigger: 'evening', nowMs: FRI_EVE_FOR_SAT });
-  assert.equal(mock.telegram.filter((m) => /รอบติดกัน/.test(m)).length, 1);
+  mock.deviceMissing = 0;
+  const n = mock.telegram.length;
+  const r = await T.run(env, { trigger: 'retry', nowMs: at('2026-11-19T23:00:00Z') });
+  assert.notEqual(r.status, 'failed', r.msg); assert.notEqual(r.status, 'skipped');
+  assert.match(mock.telegram[n], /ลองใหม่สำเร็จ/);
+  assert.equal((await T.run(env, { trigger: 'retry', nowMs: at('2026-11-19T23:15:00Z') })).status, 'skipped');
 });
 
 test('ติดต่อ Inverter ไม่ได้ กรณีแย่ที่สุดยังใช้คำขอออกนอกไม่เกิน 50', async () => {
