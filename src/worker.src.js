@@ -6,6 +6,9 @@ const TRANSIENT = ['2104004', '2104013']; // คำสั่งก่อนห�
 const POLL_TRIES = 6;
 const sleepMs = (env) => Number(env.POLL_MS ?? 4000);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// Deye Cloud ตอบว่าไม่พบ Inverter: มักเกิดชั่วคราวตอน Logger ต่อคลาวด์ใหม่ ระบบค้นหา Inverter ใหม่แล้วลองอีกครั้ง
+const isDeviceMissing = (msg) => /device\s*(is\s*)?(not\s*found|not\s*exist|offline)|ไม่พบอุปกรณ์/i.test(String(msg || ''));
+const deviceRetryMs = (env) => Number(env.DEVICE_RETRY_MS ?? 30000);
 
 async function sha256Hex(text) {
   const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
@@ -64,8 +67,8 @@ class Deye {
     return j;
   }
 
-  async device() {
-    const cached = await this.env.KV.get('deye:device', 'json');
+  async device(force) {
+    const cached = force ? null : await this.env.KV.get('deye:device', 'json');
     if (cached) return cached;
     const st = await this.ok('/station/list', { page: 1, size: 20 });
     const station = (st.stationList || [])[0];
@@ -73,6 +76,7 @@ class Deye {
     const stationId = station.id ?? station.stationId;
     const dv = await this.ok('/station/device', { page: 1, size: 50, stationIds: [stationId] });
     const list = dv.deviceListItems || [];
+    this.devices = list;
     const wanted = this.env.DEYE_DEVICE_SN;
     const inv = wanted ? list.find((d) => d.deviceSn === wanted) : list.find((d) => d.deviceType === 'INVERTER');
     if (!inv) throw new DeyeError('ไม่พบ Inverter ในระบบนี้');
@@ -98,9 +102,32 @@ class Deye {
     return j.stationDataItems || [];
   }
 
-  async readTou() {
+  // ส่งคำสั่งถึง Inverter ถ้าตอบว่าไม่พบอุปกรณ์ ค้นหา Inverter ในบัญชีใหม่ รอสักครู่ แล้วลองอีกครั้ง
+  async command(path, extra = {}, raw = false) {
+    const send = async (deviceSn) => {
+      const j = await this.call(path, { deviceSn, ...extra });
+      if (j.success === false && (!raw || isDeviceMissing(j.msg))) throw new DeyeError(j.msg || `คำสั่ง ${path} ไม่สำเร็จ`, j.code);
+      return j;
+    };
     const { deviceSn } = await this.device();
-    const r = await this.ok('/strategy/dynamicControl/read', { deviceSn });
+    try {
+      return await send(deviceSn);
+    } catch (e) {
+      if (!isDeviceMissing(e.message)) throw e;
+      const found = await this.device(true).catch(() => null);
+      const sn = (found && found.deviceSn) || deviceSn;
+      if (sn === deviceSn) await sleep(deviceRetryMs(this.env));
+      try {
+        return await send(sn);
+      } catch (e2) {
+        if (!isDeviceMissing(e2.message)) throw e2;
+        throw new DeyeError(`Deye Cloud ส่งคำสั่งถึง Inverter ไม่ได้ชั่วคราว (${e2.message})`, e2.code);
+      }
+    }
+  }
+
+  async readTou() {
+    const r = await this.command('/strategy/dynamicControl/read');
     for (let i = 0; i < POLL_TRIES; i++) {
       await sleep(sleepMs(this.env));
       const j = await this.call('/strategy/dynamicControl/readResult', { orderId: r.orderId });
@@ -115,11 +142,10 @@ class Deye {
 
   // เขียนแล้วอ่านกลับจาก Inverter ทุกครั้ง ถือว่าสำเร็จเมื่อค่าที่อ่านได้ตรงกันเท่านั้น
   async writeTou(items) {
-    const { deviceSn } = await this.device();
     let lastError = 'Inverter ไม่ยืนยันการเปลี่ยนค่า';
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        const r = await this.call('/strategy/dynamicControl', { deviceSn, timeUseSettingItems: items });
+        const r = await this.command('/strategy/dynamicControl', { timeUseSettingItems: items }, true);
         if (r.success === false && !TRANSIENT.includes(String(r.code))) throw new DeyeError(r.msg || 'Deye Cloud ปฏิเสธคำสั่ง', r.code);
         if (r.orderId) {
           for (let i = 0; i < POLL_TRIES; i++) {
@@ -132,6 +158,7 @@ class Deye {
           }
         }
       } catch (e) {
+        if (isDeviceMissing(e.message)) throw e;
         if (e instanceof DeyeError && e.code && !TRANSIENT.includes(String(e.code)) && !/^5\d\d$/.test(String(e.code))) throw e;
         lastError = e.message;
       }
@@ -259,7 +286,7 @@ async function addLog(env, entry) {
 // คำสั่งเดียวต่อครั้ง ป้องกันรอบอัตโนมัติชนกับการกดเอง
 async function withLock(env, fn) {
   if (await env.KV.get('lock')) throw new DeyeError('มีคำสั่งอื่นกำลังทำงาน ลองใหม่อีกครั้งใน 1 นาที');
-  await env.KV.put('lock', '1', { expirationTtl: 120 });
+  await env.KV.put('lock', '1', { expirationTtl: 300 });
   try { return await fn(); } finally { await env.KV.delete('lock'); }
 }
 
@@ -272,17 +299,51 @@ function runMessage(entry) {
   return `${head} สำหรับ ${d}${pv}`;
 }
 
+// รอบลองใหม่ 23:30 ทำเฉพาะเมื่อแผนของพรุ่งนี้ยังตั้งไม่สำเร็จ
+async function needsRetry(env, date) {
+  const last = ((await env.KV.get('log', 'json')) || []).find((l) => l.date === date && l.trigger !== 'morning');
+  return !last || last.status === 'failed';
+}
+
+// ค่าเป้าที่อ่านจาก Inverter ครั้งล่าสุด (ใช้ตัดสินว่าความล้มเหลวกระทบค่าไฟหรือไม่)
+async function lastKnownTarget(env, target, cfg) {
+  const t = await env.KV.get('deye:tou', 'json');
+  if (!t || !Array.isArray(t.items)) return null;
+  return prepareTou(t.items, target, cfg).current;
+}
+
+const NEXT_TRY = { evening: 'ระบบจะลองใหม่เองเวลา 23:30 น.', retry: 'ระบบจะลองอีกครั้งรอบ 05:00 น. หรือกด "ใช้แผนนี้" ในแอป' };
+
+function failureMessage(entry, trigger, known) {
+  const next = NEXT_TRY[trigger] ? '\n' + NEXT_TRY[trigger] : '';
+  if (!isDeviceMissing(entry.msg)) return `Deye: ตั้งค่าไม่สำเร็จ ค่าเดิมใน Inverter ยังคงอยู่\n${entry.msg}${next}`;
+  const now = typeof known === 'number' ? `\nค่าใน Inverter ตอนนี้ ${known}% แผนคือ ${entry.target}%` : '';
+  return `Deye: ส่งคำสั่งถึง Inverter ไม่ได้ชั่วคราว (Deye Cloud ตอบ device not found) ค่าเดิมใน Inverter ยังคงอยู่${now}${next}`;
+}
+
+async function deviceStreakWarning(env) {
+  const log = (await env.KV.get('log', 'json')) || [];
+  const auto = log.filter((l) => l.trigger !== 'manual');
+  let n = 0;
+  while (n < auto.length && auto[n].status === 'failed' && isDeviceMissing(auto[n].msg)) n++;
+  if (n < 3 || (await env.KV.get('warn:device'))) return;
+  await env.KV.put('warn:device', '1', { expirationTtl: 3 * 86400 });
+  await notify(env, `Deye: Deye Cloud ส่งคำสั่งถึง Inverter ไม่ได้ ${n} รอบติดกัน ค่าใน Inverter ยังตรงกับแผน จึงยังไม่กระทบค่าไฟ แต่ถ้าแผนเปลี่ยนระบบจะปรับไม่ได้ ลองเปิดแอป Deye Cloud ดูว่า Inverter ออนไลน์ หรือปิดเปิด Logger`);
+}
+
 async function run(env, { trigger, manualTarget, nowMs = Date.now(), quiet = false }) {
   const manual = trigger === 'manual';
   const date = planDate(nowMs);
   const entry = { trigger, date, status: 'failed' };
+  let cfg = null;
   try {
-    const cfg = await loadConfig(env);
+    if (trigger === 'retry' && !(await needsRetry(env, date))) return { trigger, date, status: 'skipped' };
+    cfg = await loadConfig(env);
     const reminder = trigger === 'evening' ? ftReminder(localDate(nowMs), cfg.ft) : null;
     if (reminder) await notify(env, reminder);
     const peaCal = trigger === 'evening' ? await checkPeaCalendar(env, nowMs).catch(() => null) : null;
     if (peaCal) await notify(env, peaCal);
-    const missed = trigger === 'manual' ? null : missedRunWarning(await env.KV.get('log', 'json'), nowMs);
+    const missed = trigger === 'manual' || trigger === 'retry' ? null : missedRunWarning(await env.KV.get('log', 'json'), nowMs);
     if (missed) await notify(env, missed);
     const deye = new Deye(env);
     let calib = await env.KV.get('calib', 'json');
@@ -309,7 +370,7 @@ async function run(env, { trigger, manualTarget, nowMs = Date.now(), quiet = fal
     const day = days.find((d) => d.date === date);
     if (!day) throw new Error(`ไม่มีพยากรณ์ของวันที่ ${date}`);
     const live = await deye.latest().catch(() => null);
-    const liveWarn = trigger === 'manual' ? null : liveWarning(live, nowMs);
+    const liveWarn = trigger === 'manual' || trigger === 'retry' ? null : liveWarning(live, nowMs);
     if (liveWarn) await notify(env, liveWarn);
     const plan = computePlan(day, cfg, live ? live.soc : undefined, calib);
     Object.assign(entry, { pvKwh: plan.pvKwh, pvMin: plan.pvMin, pvMax: plan.pvMax, sky: plan.sky.text, soc: live ? live.soc : null, savingBaht: plan.savingBaht, target: plan.target });
@@ -341,13 +402,28 @@ async function run(env, { trigger, manualTarget, nowMs = Date.now(), quiet = fal
       entry.status = 'applied';
     });
     await addLog(env, entry);
-    if (entry.status !== 'failed' && !quiet) await notify(env, 'Deye: ' + runMessage(entry));
+    const alerted = await env.KV.get('warn:pending');
+    if (alerted) await env.KV.delete('warn:pending');
+    // รอบลองใหม่แจ้งเฉพาะเมื่อมีการเปลี่ยนค่า หรือเคยแจ้งว่าไม่สำเร็จไว้
+    const say = trigger !== 'retry' || entry.status === 'applied' || alerted;
+    if (!quiet && say) await notify(env, 'Deye: ' + (trigger === 'retry' ? 'ลองใหม่สำเร็จ ' : '') + runMessage(entry));
     return entry;
   } catch (e) {
     entry.status = 'failed';
     entry.msg = String(e.message || e).slice(0, 240);
-    if (!quiet) await notify(env, `Deye: ตั้งค่าไม่สำเร็จ ค่าเดิมใน Inverter ยังคงอยู่\n${entry.msg}`);
+    if (e && e.code) entry.code = String(e.code);
+    let known = null;
+    if (cfg && typeof entry.target === 'number') known = await lastKnownTarget(env, entry.target, cfg).catch(() => null);
+    // Inverter ติดต่อไม่ได้ชั่วคราว แต่ค่าที่อ่านได้ล่าสุดตรงกับแผนอยู่แล้ว: ไม่กระทบค่าไฟ จึงไม่ปลุกผู้ใช้
+    const harmless = !manual && isDeviceMissing(entry.msg) && known === entry.target;
+    if (harmless) entry.note = 'ค่าใน Inverter ตรงกับแผนอยู่แล้ว ไม่กระทบค่าไฟ';
+    if (!quiet && !harmless) {
+      await notify(env, failureMessage(entry, trigger, known));
+      if (!manual) await env.KV.put('warn:pending', '1', { expirationTtl: 86400 });
+    }
     await addLog(env, entry).catch(() => {});
+    // ติดต่อไม่ได้ติดกันหลายรอบแม้ไม่กระทบค่าไฟ ให้รู้ไว้ ไม่เกิน 1 ครั้งใน 3 วัน
+    if (!quiet && harmless) await deviceStreakWarning(env).catch(() => {});
     return entry;
   }
 }
@@ -382,7 +458,7 @@ async function buildState(env) {
   return { cfg, plans, forecastError, live, log: log || [], override, tou, device, calib, histDays: (hist || []).map((d) => d.d), offPeakDays: upcomingOffPeak(localDate(nowMs), 120, cfg),
     daily: dailySummary(hist, cfg),
     status: {
-      lastAuto: (log || []).find((l) => l.trigger === 'evening' || l.trigger === 'morning') || null,
+      lastAuto: (log || []).find((l) => l.trigger === 'evening' || l.trigger === 'morning' || l.trigger === 'retry') || null,
       nextRun: nextRunAt(nowMs), telegram: Boolean(env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID), telegramCommands: Boolean(tgHook),
     },
     now: nowMs, peakPrice: peakPrice(cfg), offPeakPrice: offPeakPrice(cfg) };
@@ -698,6 +774,18 @@ async function handleApi(req, env, path) {
     return json(r, r.error ? 400 : 200);
   }
   if (path === '/api/override/clear') { await env.KV.delete('override'); return json({ ok: true }); }
+  if (path === '/api/device/check') {
+    // ตรวจการเชื่อมต่อ: ค้นหา Inverter ในบัญชีใหม่ แล้วลองอ่านตาราง TOU
+    const deye = new Deye(env);
+    const device = await deye.device(true);
+    const devices = (deye.devices || []).map((d) => ({ sn: d.deviceSn, type: d.deviceType, status: d.connectStatus ?? d.status ?? null, at: d.collectionTime ?? d.updateTime ?? null }));
+    try {
+      await deye.readTou();
+      return json({ ok: true, device, devices });
+    } catch (e) {
+      return json({ ok: false, device, devices, error: String(e.message || e), code: e.code ?? null });
+    }
+  }
   if (path === '/api/tou/refresh') {
     const deye = new Deye(env);
     const items = await deye.readTou();
@@ -734,7 +822,8 @@ export default {
 
   async scheduled(event, env, ctx) {
     const nowMs = event.scheduledTime || Date.now();
-    ctx.waitUntil(run(env, { trigger: localHour(nowMs) < 9 ? 'morning' : 'evening', nowMs })
+    const h = localHour(nowMs);
+    ctx.waitUntil(run(env, { trigger: h < 9 ? 'morning' : h === 23 ? 'retry' : 'evening', nowMs })
       .catch((e) => notify(env, `Deye: ระบบขัดข้องระหว่างรอบอัตโนมัติ ค่าใน Inverter อาจยังไม่ถูกปรับ\n${String(e.message || e).slice(0, 200)}`)));
   },
 

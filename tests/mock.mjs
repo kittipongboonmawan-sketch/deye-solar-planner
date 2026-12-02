@@ -37,6 +37,7 @@ export function createMock(opts = {}) {
     forecastFail: opts.forecastFail || false, transientOnce: opts.transientOnce || false, tokenExpiredOnce: opts.tokenExpiredOnce || false,
     badLogin: opts.badLogin || false, updatedAt: opts.updatedAt, latestFail: opts.latestFail || false, generation: opts.generation ?? 31.5, telegram: [],
     prevK: opts.prevK ?? opts.k ?? 0.5, prevFail: opts.prevFail || false, socFull: opts.socFull || false, loadW: opts.loadW ?? 2000, framesAsked: [],
+    deviceMissing: opts.deviceMissing || 0, invSn: opts.invSn || 'INV123',
   };
   const reply = (o, status = 200) => new Response(JSON.stringify(o), { status, headers: { 'content-type': 'application/json' } });
   st.handle = async (input, init = {}) => {
@@ -66,7 +67,7 @@ export function createMock(opts = {}) {
     if (path === '/account/token') return st.badLogin ? reply({ success: false, msg: 'auth failed', code: '2101019' }) : reply({ success: true, code: '1000000', accessToken: 'tok-' + st.calls.length, expiresIn: 5184000 });
     if (st.tokenExpiredOnce) { st.tokenExpiredOnce = false; return reply({ msg: 'expired' }, 401); }
     if (path === '/station/list') return reply({ success: true, stationList: [{ id: 77, name: 'บ้าน' }] });
-    if (path === '/station/device') return reply({ success: true, deviceListItems: [{ deviceSn: 'LOGGER1', deviceType: 'COLLECTOR' }, { deviceSn: 'INV123', deviceType: 'INVERTER' }] });
+    if (path === '/station/device') return reply({ success: true, deviceListItems: [{ deviceSn: 'LOGGER1', deviceType: 'COLLECTOR' }, { deviceSn: st.invSn, deviceType: 'INVERTER', connectStatus: 1 }] });
     if (path === '/station/latest' && st.latestFail) return reply({ success: false, msg: 'device offline' });
     if (path === '/station/latest') return reply({ success: true, batterySOC: st.soc, generationPower: 1200, consumptionPower: 900, wirePower: 0, batteryPower: -300, lastUpdateTime: st.updatedAt ?? null });
     if (path === '/station/history' && body.granularity === 1) {
@@ -82,6 +83,10 @@ export function createMock(opts = {}) {
       return reply({ success: true, stationDataItems: items });
     }
     if (path === '/station/history') return reply({ success: true, stationDataItems: [{ generationValue: st.generation }] });
+    if (path === '/strategy/dynamicControl/read' || path === '/strategy/dynamicControl') {
+      // Deye Cloud ตอบว่าไม่พบอุปกรณ์: ช่วงที่ Logger หลุดชั่วคราว หรือ SN ที่ส่งมาไม่ใช่ของบัญชีนี้
+      if (st.deviceMissing > 0 || body.deviceSn !== st.invSn) { if (body.deviceSn === st.invSn) st.deviceMissing--; return reply({ success: false, code: '2101031', msg: 'device not found' }); }
+    }
     if (path === '/strategy/dynamicControl/read') return reply({ success: true, orderId: 1001 });
     if (path === '/strategy/dynamicControl/readResult') return reply({ success: true, timeUseSettingItems: st.tou });
     if (path === '/strategy/dynamicControl') {

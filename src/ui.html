@@ -316,7 +316,7 @@ const ago=ms=>{const m=Math.round((Date.now()-ms)/60000);return m<1?'เมื�
 function statusHtml(){
   const st=S.status||{},L=S.live||{},row=(l,v)=>`<div><dt>${l}</dt><dd>${v}</dd></div>`,good=t=>`<span class="ok">✓ ${t}</span>`,bad=t=>`<span class="bad">✕ ${t}</span>`;
   const last=st.lastAuto,up=typeof L.updatedAt==='number'&&L.updatedAt>0?(L.updatedAt>1e12?L.updatedAt:L.updatedAt*1000):null;
-  const lastTxt=!last?'ยังไม่มี':(last.status==='failed'?bad:good)(`${esc(ST[last.status]||last.status)} ${esc(fmtTs(last.ts))}`);
+  const lastTxt=!last?'ยังไม่มี':(last.status==='failed'&&!last.note?bad:good)(`${esc(ST[last.status]||last.status)} ${esc(fmtTs(last.ts))}${last.note?' (ไม่กระทบค่าไฟ)':''}`);
   const inv=L.error?bad('อ่านค่าไม่ได้'):up?(Date.now()-up>3600e3?bad:good)(`อัปเดต${ago(up)}`):'–';
   return `<section class="block"><h2>สถานะระบบ</h2><dl class="facts stat">
   ${row('โหมด',S.cfg.mode==='auto'?'อัตโนมัติ':'ดูอย่างเดียว')}${row('รอบอัตโนมัติล่าสุด',lastTxt)}${row('รอบถัดไป',st.nextRun?esc(fmtTs(st.nextRun)):'–')}
@@ -352,7 +352,7 @@ function planTab(){
 }
 
 const ST={applied:'เปลี่ยนค่าแล้ว',unchanged:'ค่าตรงอยู่แล้ว',observe:'ดูอย่างเดียว',failed:'ไม่สำเร็จ'};
-const TR={evening:'รอบ 21:30',morning:'รอบ 05:00',manual:'สั่งเอง'};
+const TR={evening:'รอบ 21:30',morning:'รอบ 05:00',retry:'ลองใหม่ 23:30',manual:'สั่งเอง'};
 function energyHtml(){
   const D=S.daily||[];
   if(!D.length)return `<section class="block"><h2>พลังงาน 14 วันล่าสุด</h2><p class="muted">ยังไม่มีข้อมูล กดดึงข้อมูลย้อนหลังในหน้าแผน หรือรอรอบ 21:30 คืนนี้</p></section>`;
@@ -385,7 +385,7 @@ function historyTab(){
   S.log.filter(l=>l.ts>=since&&(l.status==='applied'||l.status==='unchanged')&&typeof l.savingBaht==='number').forEach(l=>{if(!(l.date in byDate))byDate[l.date]=l.savingBaht});
   const vals=Object.values(byDate),total=vals.reduce((a,b)=>a+b,0);
   const items=S.log.map(l=>`<li><div class="l1"><span>${esc(fmt(l.date,{weekday:'short',day:'numeric',month:'short'}))}${typeof l.target==='number'?` เป้า ${l.target}%`:''}</span><span class="st-${esc(l.status)}">${esc(ST[l.status]||l.status)}</span></div>
-   <div class="l2">${esc(TR[l.trigger]||'')} ${esc(fmtTs(l.ts))}${l.sky?` ${esc(l.sky)}`:''}${typeof l.pvKwh==='number'?` คาดผลิต ${n1(l.pvKwh)} kWh`:''}${typeof l.actualPvKwh==='number'?` ผลิตจริง ${n1(l.actualPvKwh)} kWh`:''}</div>${l.msg?`<div class="l2 st-failed">${esc(l.msg)}</div>`:''}${l.learnError?`<div class="l2">เก็บข้อมูลจริงไม่สำเร็จ: ${esc(l.learnError)}</div>`:''}</li>`).join('');
+   <div class="l2">${esc(TR[l.trigger]||'')} ${esc(fmtTs(l.ts))}${l.sky?` ${esc(l.sky)}`:''}${typeof l.pvKwh==='number'?` คาดผลิต ${n1(l.pvKwh)} kWh`:''}${typeof l.actualPvKwh==='number'?` ผลิตจริง ${n1(l.actualPvKwh)} kWh`:''}</div>${l.msg?`<div class="l2 st-failed">${esc(l.msg)}</div>`:''}${l.note?`<div class="l2">${esc(l.note)}</div>`:''}${l.learnError?`<div class="l2">เก็บข้อมูลจริงไม่สำเร็จ: ${esc(l.learnError)}</div>`:''}</li>`).join('');
   return energyHtml()+`<section class="block"><h2>ประหยัดโดยประมาณ 30 วัน</h2><p class="sum">${n0(total)}<small>บาท</small></p><p class="muted">เทียบกับตั้งเป้า ${S.cfg.baselineTarget}% ตายตัว จาก ${vals.length} วันที่ระบบตั้งค่าจริง</p></section>
   <section class="block"><h2>ประวัติการทำงาน</h2>${items?`<ul class="log">${items}</ul>`:'<p class="muted">ระบบจะเริ่มบันทึกหลังรอบ 21:30 คืนนี้</p>'}</section>`;
 }

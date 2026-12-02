@@ -4,11 +4,12 @@ import worker from '../dist/worker.js';
 import { createMock, FakeKV, makeForecast, makeForecastMulti, defaultTou } from './mock.mjs';
 
 const T = worker.__test;
-const ENV = { DEYE_APP_ID: 'a', DEYE_APP_SECRET: 's', DEYE_EMAIL: 'x@y.z', DEYE_PASSWORD: 'p', APP_PASSWORD: 'correct horse', POLL_MS: 0, RETRY_MS: 0, TELEGRAM_BOT_TOKEN: 't', TELEGRAM_CHAT_ID: '1' };
+const ENV = { DEYE_APP_ID: 'a', DEYE_APP_SECRET: 's', DEYE_EMAIL: 'x@y.z', DEYE_PASSWORD: 'p', APP_PASSWORD: 'correct horse', POLL_MS: 0, RETRY_MS: 0, DEVICE_RETRY_MS: 0, TELEGRAM_BOT_TOKEN: 't', TELEGRAM_CHAT_ID: '1' };
 // พฤหัสบดี 19 พ.ย. 2569 เวลา 21:30 น. → แผนของวันศุกร์
 const EVENING = Date.parse('2026-11-19T14:30:00Z');
 const MORNING = Date.parse('2026-11-19T22:00:00Z'); // ศุกร์ 05:00 น.
 const FRI_EVE_FOR_SAT = Date.parse('2026-11-20T14:30:00Z');
+const RETRY = Date.parse('2026-11-19T16:30:00Z'); // พฤหัสบดี 23:30 น.
 
 async function setup(opts = {}, cfg = { mode: 'auto' }) {
   const mock = createMock({ startDate: '2026-11-19', ...opts });
@@ -622,4 +623,97 @@ test('Telegram: สลับโหมดด้วยปุ่มยืนยั�
   assert.ok(lastTg(mock, 'setMyCommands'));
   const st = await (await worker.fetch(req('/api/state', { headers: { cookie } }), env)).json();
   assert.equal(st.status.telegramCommands, true);
+});
+
+test('Deye ตอบ device not found ครั้งเดียว: ค้นหา Inverter ใหม่ รอ แล้วสำเร็จ', async () => {
+  const { mock, env } = await setup({ k: 0.95, deviceMissing: 1 });
+  const e = await T.run(env, { trigger: 'evening', nowMs: EVENING });
+  assert.equal(e.status, 'applied', e.msg);
+  assert.equal(mock.calls.filter((c) => c === '/station/device').length, 2);
+  assert.ok(!mock.telegram.some((m) => /ไม่ได้|ไม่สำเร็จ/.test(m)), JSON.stringify(mock.telegram));
+});
+
+test('SN ที่จำไว้ใช้ไม่ได้แล้ว: ค้นหาใหม่ แล้วสั่งด้วย SN ใหม่', async () => {
+  const { mock, env } = await setup({ k: 0.95 });
+  await env.KV.put('deye:device', JSON.stringify({ stationId: 77, deviceSn: 'OLD1', stationName: 'บ้าน' }));
+  const e = await T.run(env, { trigger: 'evening', nowMs: EVENING });
+  assert.equal(e.status, 'applied', e.msg);
+  assert.equal(mock.writes[0].deviceSn, 'INV123');
+  assert.equal((await env.KV.get('deye:device', 'json')).deviceSn, 'INV123');
+});
+
+test('ติดต่อ Inverter ไม่ได้ แต่ค่าเดิมตรงกับแผน: ไม่ส่ง Telegram และบันทึกว่าไม่กระทบค่าไฟ', async () => {
+  const { mock, env } = await setup({ k: 0.95, deviceMissing: 99, tou: defaultTou(30) });
+  await env.KV.put('deye:tou', JSON.stringify({ items: defaultTou(30), at: 1 }));
+  const e = await T.run(env, { trigger: 'evening', nowMs: EVENING });
+  assert.equal(e.status, 'failed'); assert.equal(e.target, 30);
+  assert.match(e.msg, /device not found/); assert.match(e.note, /ไม่กระทบค่าไฟ/);
+  assert.deepEqual(mock.telegram, []);
+  assert.equal(mock.writes.length, 0);
+});
+
+test('ติดต่อ Inverter ไม่ได้และค่าเดิมไม่ตรงแผน: แจ้งค่าปัจจุบันและเวลาที่จะลองใหม่', async () => {
+  const { mock, env } = await setup({ k: 0.95, deviceMissing: 99 });
+  await env.KV.put('deye:tou', JSON.stringify({ items: defaultTou(75), at: 1 }));
+  const e = await T.run(env, { trigger: 'evening', nowMs: EVENING });
+  assert.equal(e.status, 'failed'); assert.equal(e.note, undefined);
+  assert.equal(mock.telegram.length, 1);
+  assert.match(mock.telegram[0], /ส่งคำสั่งถึง Inverter ไม่ได้ชั่วคราว/);
+  assert.match(mock.telegram[0], /ตอนนี้ 75% แผนคือ 30%/);
+  assert.match(mock.telegram[0], /23:30/);
+});
+
+test('รอบ 23:30: ลองใหม่เมื่อรอบ 21:30 ไม่สำเร็จ แจ้งว่าสำเร็จ แล้วรอบซ้ำถูกข้าม', async () => {
+  const { mock, env } = await setup({ k: 0.95, deviceMissing: 99 });
+  await env.KV.put('deye:tou', JSON.stringify({ items: defaultTou(75), at: 1 }));
+  await T.run(env, { trigger: 'evening', nowMs: EVENING });
+  mock.deviceMissing = 0;
+  const n = mock.telegram.length;
+  let p; await worker.scheduled({ scheduledTime: RETRY }, env, { waitUntil: (x) => { p = x; } }); const r = await p;
+  assert.equal(r.trigger, 'retry'); assert.equal(r.status, 'applied', r.msg);
+  assert.equal(mock.telegram.length, n + 1); assert.match(mock.telegram[n], /ลองใหม่สำเร็จ/);
+  const logLen = (await env.KV.get('log', 'json')).length;
+  const again = await T.run(env, { trigger: 'retry', nowMs: RETRY + 60e3 });
+  assert.equal(again.status, 'skipped');
+  assert.equal((await env.KV.get('log', 'json')).length, logLen);
+  assert.equal(mock.telegram.length, n + 1);
+  const st = await (await worker.fetch(req('/api/state', { headers: { cookie: await login(env) } }), env)).json();
+  assert.equal(st.status.lastAuto.trigger, 'retry');
+});
+
+test('รอบ 23:30: รอบ 21:30 สำเร็จแล้ว ไม่แตะ Inverter และไม่ส่งข้อความ', async () => {
+  const { mock, env } = await setup({ k: 0.95 });
+  await T.run(env, { trigger: 'evening', nowMs: EVENING });
+  const calls = mock.calls.length, n = mock.telegram.length;
+  const r = await T.run(env, { trigger: 'retry', nowMs: RETRY });
+  assert.equal(r.status, 'skipped'); assert.equal(mock.calls.length, calls); assert.equal(mock.telegram.length, n);
+});
+
+test('ติดต่อไม่ได้ 3 รอบติดกันแม้ไม่กระทบค่าไฟ: แจ้งครั้งเดียว', async () => {
+  const { mock, env } = await setup({ k: 0.95, deviceMissing: 999, tou: defaultTou(30) });
+  await env.KV.put('deye:tou', JSON.stringify({ items: defaultTou(30), at: 1 }));
+  await T.run(env, { trigger: 'evening', nowMs: EVENING });
+  await T.run(env, { trigger: 'retry', nowMs: RETRY });
+  assert.deepEqual(mock.telegram, []);
+  await T.run(env, { trigger: 'morning', nowMs: MORNING });
+  assert.equal(mock.telegram.filter((m) => /3 รอบติดกัน/.test(m)).length, 1, JSON.stringify(mock.telegram));
+  await T.run(env, { trigger: 'evening', nowMs: FRI_EVE_FOR_SAT });
+  assert.equal(mock.telegram.filter((m) => /รอบติดกัน/.test(m)).length, 1);
+});
+
+test('ติดต่อ Inverter ไม่ได้ กรณีแย่ที่สุดยังใช้คำขอออกนอกไม่เกิน 50', async () => {
+  const { mock, env } = await setup({ k: 0.3, deviceMissing: 999 });
+  await T.run(env, { trigger: 'evening', nowMs: EVENING });
+  assert.ok(mock.calls.length <= 50, `ใช้ ${mock.calls.length} คำขอ`);
+});
+
+test('ตรวจการเชื่อมต่อ: บอกรายการอุปกรณ์ และผลการอ่าน TOU', async () => {
+  const { mock, env } = await setup({ deviceMissing: 999 });
+  const cookie = await login(env);
+  const bad = await (await worker.fetch(post('/api/device/check', {}, { cookie }), env)).json();
+  assert.equal(bad.ok, false); assert.match(bad.error, /device not found/);
+  assert.equal(bad.device.deviceSn, 'INV123'); assert.equal(bad.devices.length, 2);
+  mock.deviceMissing = 0;
+  const good = await (await worker.fetch(post('/api/device/check', {}, { cookie }), env)).json();
+  assert.equal(good.ok, true);
 });
