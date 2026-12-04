@@ -188,7 +188,8 @@ async function loadConfig(env) {
 }
 
 // ใช้ 3 แบบจำลองแล้วเอาค่ากลาง: ECMWF, NOAA GFS, DWD ICON
-const FORECAST_MODELS = 'ecmwf_ifs025,gfs_seamless,icon_seamless';
+// ทดสอบย้อนหลัง 40 วันกับข้อมูลจริง (ต.ค.–พ.ย. 2569): ECMWF+ICON คลาดเฉลี่ย 15.9% ส่วน GFS คลาด 24% แย่กว่าการเดาจากค่าปกติ จึงไม่ใช้
+const FORECAST_MODELS = 'ecmwf_ifs025,icon_seamless';
 
 async function getForecast(env, cfg, calib) {
   const key = `fc2:${cfg.lat},${cfg.lon},${cfg.tilt},${cfg.azimuth}`;
@@ -251,11 +252,38 @@ const HIST_KEEP = 45;
 // เก็บข้อมูลจริงรายชั่วโมงของวันหนึ่งจาก Inverter
 async function recordDay(env, deye, date) {
   const rec = dayRecord(await deye.frames(date), date);
-  const hist = ((await env.KV.get('hist', 'json')) || []).filter((d) => d.d !== date);
+  const all = (await env.KV.get('hist', 'json')) || [];
+  // ถ้า Deye ส่งข้อมูลมาน้อยกว่าที่เก็บไว้แล้ว (เช่นคลาวด์ขัดข้อง) เก็บของเดิมไว้
+  const frames = (r) => r.n.reduce((s, x) => s + x, 0);
+  const old = all.find((d) => d.d === date);
+  if (old && Array.isArray(old.n) && frames(old) > frames(rec)) return old;
+  const hist = all.filter((d) => d.d !== date);
   hist.push(rec);
   hist.sort((a, b) => (a.d < b.d ? -1 : 1));
   await env.KV.put('hist', JSON.stringify(hist.slice(-HIST_KEEP)));
   return rec;
+}
+
+// ชั่วโมงที่แบตเต็มแล้วแผงถูกลดกำลังให้เท่ากับที่บ้านใช้ (ไม่ได้ขายไฟคืน) ผลิตจริงวันนั้นจึงต่ำกว่าที่แผงทำได้
+function cappedRange(rec) {
+  const hs = [];
+  for (let h = 8; h <= 16; h++) if (rec.n[h] >= 6 && typeof rec.smax[h] === 'number' && rec.smax[h] >= 97 && rec.pv[h] <= rec.ld[h] + 0.3) hs.push(h);
+  return hs.length ? [hs[0], hs[hs.length - 1]] : null;
+}
+
+// ใส่ผลผลิตจริงลงในประวัติของวันนั้น พร้อมบอกช่วงที่แบตเต็ม เพื่อไม่ให้ดูเหมือนพยากรณ์ผิด
+async function markActual(env, date, rec) {
+  const actual = Math.round(rec.pv.reduce((s, v) => s + v, 0) * 10) / 10;
+  const capped = cappedRange(rec);
+  const log = (await env.KV.get('log', 'json')) || [];
+  let touched = false;
+  log.forEach((l) => {
+    if (l.date !== date) return;
+    l.actualPvKwh = actual;
+    if (capped) l.capped = capped; else delete l.capped;
+    touched = true;
+  });
+  if (touched) await env.KV.put('log', JSON.stringify(log));
 }
 
 // คำนวณสถิติใหม่จากข้อมูลที่เก็บไว้ทั้งหมด
@@ -356,12 +384,7 @@ async function run(env, { trigger, manualTarget, nowMs = Date.now(), quiet = fal
       // เก็บผลผลิตจริงของวันนี้ แล้วเรียนรู้ใหม่ก่อนวางแผนพรุ่งนี้ ถ้าขั้นนี้พังยังวางแผนต่อด้วยสถิติเดิม
       const today = localDate(nowMs);
       try {
-        const rec = await recordDay(env, deye, today);
-        const actual = Math.round(rec.pv.reduce((s, v) => s + v, 0) * 10) / 10;
-        const log = (await env.KV.get('log', 'json')) || [];
-        let touched = false;
-        log.forEach((l) => { if (l.date === today) { l.actualPvKwh = actual; touched = true; } });
-        if (touched) await env.KV.put('log', JSON.stringify(log));
+        await markActual(env, today, await recordDay(env, deye, today));
         calib = (await relearn(env, cfg)) || calib;
       } catch (e) {
         entry.learnError = String(e.message || e).slice(0, 160);
@@ -369,6 +392,16 @@ async function run(env, { trigger, manualTarget, nowMs = Date.now(), quiet = fal
           await env.KV.put('warn:learn', '1', { expirationTtl: 3 * 86400 });
           await notify(env, `Deye: เก็บข้อมูลจริงวันนี้ไม่สำเร็จ ระบบยังวางแผนต่อด้วยสถิติเดิม\n${entry.learnError}`);
         }
+      }
+    }
+    if (trigger === 'morning') {
+      // รอบ 21:30 เก็บข้อมูลเมื่อวานไม่ครบชั่วโมงสุดท้าย วันนั้นจึงถูกตัดออกจากสถิติ เก็บใหม่ให้ครบแล้วเรียนรู้อีกรอบ
+      try {
+        const y = addDays(localDate(nowMs), -1);
+        await markActual(env, y, await recordDay(env, deye, y));
+        calib = (await relearn(env, cfg)) || calib;
+      } catch (e) {
+        entry.learnError = String(e.message || e).slice(0, 160);
       }
     }
     const days = await getForecast(env, cfg, calib);
@@ -800,7 +833,8 @@ async function handleApi(req, env, path) {
       const date = String(body.date);
       if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || date >= today || date < addDays(today, -HIST_KEEP)) return json({ error: `วันที่ต้องอยู่ใน ${HIST_KEEP} วันที่ผ่านมา` }, 400);
       const rec = await recordDay(env, new Deye(env), date);
-      return json({ ok: true, date, pvKwh: Math.round(rec.pv.reduce((s, v) => s + v, 0) * 10) / 10 });
+      await markActual(env, date, rec);
+      return json({ ok: true, date, pvKwh: Math.round(rec.pv.reduce((s, v) => s + v, 0) * 10) / 10, capped: cappedRange(rec) });
     }
     if (body.recompute) return json({ ok: true, calib: await relearn(env, cfg) });
     return json({ error: 'ไม่ระบุคำสั่ง' }, 400);

@@ -37,7 +37,7 @@ export function createMock(opts = {}) {
     forecastFail: opts.forecastFail || false, transientOnce: opts.transientOnce || false, tokenExpiredOnce: opts.tokenExpiredOnce || false,
     badLogin: opts.badLogin || false, updatedAt: opts.updatedAt, latestFail: opts.latestFail || false, generation: opts.generation ?? 31.5, telegram: [],
     prevK: opts.prevK ?? opts.k ?? 0.5, prevFail: opts.prevFail || false, socFull: opts.socFull || false, loadW: opts.loadW ?? 2000, framesAsked: [],
-    deviceMissing: opts.deviceMissing || 0, invSn: opts.invSn || 'INV123',
+    deviceMissing: opts.deviceMissing || 0, invSn: opts.invSn || 'INV123', urls: [],
   };
   const reply = (o, status = 200) => new Response(JSON.stringify(o), { status, headers: { 'content-type': 'application/json' } });
   st.handle = async (input, init = {}) => {
@@ -45,6 +45,7 @@ export function createMock(opts = {}) {
     const path = url.pathname.replace(/^\/v1\.0/, '');
     const body = init.body ? JSON.parse(init.body) : {};
     st.calls.push(path);
+    st.urls.push(url.href);
     if (url.hostname === 'api.telegram.org') {
       const method = path.split('/').pop();
       (st.tg = st.tg || []).push({ method, body });
@@ -73,6 +74,7 @@ export function createMock(opts = {}) {
     if (path === '/station/history' && body.granularity === 1) {
       // เฟรมทุก 5 นาทีของวันที่ขอ (เวลาไทย): แผงเป็นรูปโค้ง sin รวมทั้งวัน = generation kWh
       st.framesAsked.push(body.startAt);
+      if (st.framesEmpty) return reply({ success: true, stationDataItems: [] });
       const t0 = Date.parse(body.startAt + 'T00:00:00Z') / 1000 - 7 * 3600, A = st.generation / 7.639 * 1000;
       const items = [];
       for (let i = 0; i < 288; i++) {

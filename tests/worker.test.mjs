@@ -793,3 +793,68 @@ test('ตรวจการเชื่อมต่อ: บอกรายกา
   const good = await (await worker.fetch(post('/api/device/check', {}, { cookie }), env)).json();
   assert.equal(good.ok, true);
 });
+
+test('รอบ 05:00 เก็บข้อมูลเมื่อวานใหม่ให้ครบทั้งวัน แล้วเรียนรู้อีกรอบ', async () => {
+  const { mock, env } = await setup({ k: 0.95 });
+  // จำลองว่ารอบ 21:30 เก็บไว้แค่ถึง 21:25 (ชั่วโมง 21 มี 5 เฟรม ชั่วโมง 22–23 ว่าง)
+  const part = { d: '2026-11-19', pv: Array(24).fill(1), ld: Array(24).fill(1), chg: Array(24).fill(0), buy: Array(24).fill(0), smax: Array(24).fill(50), n: Array(24).fill(12) };
+  part.n[21] = 5; part.n[22] = 0; part.n[23] = 0;
+  await env.KV.put('hist', JSON.stringify([part]));
+  const r = await T.run(env, { trigger: 'morning', nowMs: MORNING });
+  assert.notEqual(r.status, 'failed', r.msg); assert.equal(r.learnError, undefined);
+  assert.ok(mock.framesAsked.includes('2026-11-19'));
+  const rec = (await env.KV.get('hist', 'json')).find((d) => d.d === '2026-11-19');
+  assert.ok(rec.n[21] >= 12 && rec.n[23] >= 12, JSON.stringify(rec.n));
+  assert.ok(await env.KV.get('calib', 'json'));
+});
+
+test('Deye ส่งข้อมูลย้อนหลังมาว่าง: ไม่ทับข้อมูลเดิมที่ครบกว่า', async () => {
+  const { mock, env } = await setup({ k: 0.95 });
+  const full = { d: '2026-11-19', pv: Array(24).fill(2), ld: Array(24).fill(1), chg: Array(24).fill(0), buy: Array(24).fill(0), smax: Array(24).fill(50), n: Array(24).fill(12) };
+  await env.KV.put('hist', JSON.stringify([full]));
+  mock.framesEmpty = true;
+  const r = await T.run(env, { trigger: 'morning', nowMs: MORNING });
+  assert.notEqual(r.status, 'failed', r.msg);
+  const rec = (await env.KV.get('hist', 'json')).find((d) => d.d === '2026-11-19');
+  assert.equal(rec.pv[12], 2);
+});
+
+test('พยากรณ์ใช้เฉพาะ ECMWF และ ICON (GFS แม่นน้อยกว่าในทดสอบย้อนหลัง)', async () => {
+  const { mock, env } = await setup({ k: 0.95 });
+  await T.run(env, { trigger: 'evening', nowMs: EVENING });
+  const urls = mock.urls.filter((u) => /open-meteo|forecast/.test(u));
+  assert.ok(urls.length > 0);
+  for (const u of urls) { const m = new URL(u).searchParams.get('models'); if (m) assert.equal(m, 'ecmwf_ifs025,icon_seamless'); }
+});
+
+test('ประวัติบอกช่วงที่แบตเต็มจนแผงลดกำลัง เพื่อไม่ให้ดูเหมือนพยากรณ์ผิด', async () => {
+  const { env } = await setup({ k: 0.95, socFull: true, loadW: 1200 });
+  await env.KV.put('log', JSON.stringify([{ ts: 1, trigger: 'evening', date: '2026-11-19', status: 'unchanged', pvKwh: 33 }]));
+  await T.run(env, { trigger: 'evening', nowMs: EVENING });
+  const e = (await env.KV.get('log', 'json')).find((l) => l.date === '2026-11-19');
+  assert.equal(typeof e.actualPvKwh, 'number');
+  assert.ok(Array.isArray(e.capped) && e.capped[0] >= 8 && e.capped[1] <= 16, JSON.stringify(e.capped));
+  const html = await (await worker.fetch(req('/', { headers: { cookie: await login(env) } }), env)).text();
+  assert.match(html, /แบตเต็มช่วง/);
+});
+
+test('วันที่แบตไม่เต็ม: ไม่มีหมายเหตุแบตเต็ม', async () => {
+  const { env } = await setup({ k: 0.95 });
+  await env.KV.put('log', JSON.stringify([{ ts: 1, trigger: 'evening', date: '2026-11-19', status: 'unchanged', pvKwh: 33 }]));
+  await T.run(env, { trigger: 'evening', nowMs: EVENING });
+  const e = (await env.KV.get('log', 'json')).find((l) => l.date === '2026-11-19');
+  assert.equal(e.capped, undefined);
+});
+
+test('เก็บข้อมูลย้อนหลังรายวัน: ใส่ผลผลิตจริงและช่วงแบตเต็มในประวัติด้วย', async () => {
+  const { env } = await setup({ k: 0.95, socFull: true, loadW: 1200 });
+  await env.KV.put('log', JSON.stringify([{ ts: 1, trigger: 'evening', date: '2026-11-18', status: 'unchanged', pvKwh: 33 }]));
+  const cookie = await login(env);
+  const today = new Date(Date.now() + 7 * 3600e3).toISOString().slice(0, 10);
+  const d = new Date(Date.parse(today) - 2 * 86400e3).toISOString().slice(0, 10);
+  await env.KV.put('log', JSON.stringify([{ ts: 1, trigger: 'evening', date: d, status: 'unchanged', pvKwh: 33 }]));
+  const r = await (await worker.fetch(post('/api/learn', { date: d }, { cookie }), env)).json();
+  assert.equal(r.ok, true); assert.ok(Array.isArray(r.capped));
+  const e = (await env.KV.get('log', 'json')).find((l) => l.date === d);
+  assert.equal(typeof e.actualPvKwh, 'number'); assert.ok(Array.isArray(e.capped));
+});
