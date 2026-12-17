@@ -393,10 +393,11 @@ function historyTab(){
 
 function balanceBlock(){
   const b=S.balance||{},c=S.cfg,d=x=>esc(fmt(x,{weekday:'short',day:'numeric',month:'short'}));
-  const st=!c.balanceWeekly?'ปิดอยู่':b.scheduled?`ตั้งไว้สำหรับ${d(b.scheduled)}`:b.next?`รอบถัดไป${d(b.next)} ถ้าแดดไม่เติมแบตจนเต็มเองก่อนหน้านั้น`:'ยังไม่ถึงรอบ';
+  const st=b.forced?`สั่งชาร์จเต็ม${d(b.forced)}แล้ว`:!c.balanceWeekly?'รอบอัตโนมัติปิดอยู่':b.scheduled?`ตั้งไว้สำหรับ${d(b.scheduled)}`:b.next?`รอบถัดไป${d(b.next)} ถ้าแดดไม่เติมแบตจนเต็มเองก่อนหน้านั้น`:'ยังไม่ถึงรอบ';
+  const btn=b.forced?`<button class="btn" id="balCancel" type="button" ${busy?'disabled':''}>ยกเลิกรอบ${d(b.forced)}</button>`:b.nextOffPeak&&b.scheduled!==b.nextOffPeak?`<button class="btn" id="balNow" type="button" data-d="${esc(b.nextOffPeak)}" ${busy?'disabled':''}>ชาร์จเต็ม${d(b.nextOffPeak)}</button>`:'';
   return `<section class="block"><h2>ถนอมแบต</h2><label class="chk"><input type="checkbox" id="balW" ${c.balanceWeekly?'checked':''}> ชาร์จเต็ม 100% สัปดาห์ละครั้งในวันหยุด เพื่อให้ BMS บาลานซ์เซลล์</label>
   <p class="hint">วันหยุดไฟราคา Off-Peak ทั้งวัน: เช้าเก็บไฟแดดไว้ในแบต บ่ายเติมจากสายช้า ๆ จนเต็ม ค้างไว้ถึง 17:00 แล้วใช้ไฟตามปกติ ถ้าสัปดาห์นั้นแบตเต็มจากแดดเองนาน 2 ชั่วโมงขึ้นไปแล้วจะข้ามให้</p>
-  <p class="hint">เต็มครั้งล่าสุด: ${b.lastFull?d(b.lastFull):'ยังไม่มีข้อมูล'} · ${st}</p></section>`;
+  <p class="hint">เต็มครั้งล่าสุด: ${b.lastFull?d(b.lastFull):'ยังไม่มีข้อมูล'} · ${st}</p>${btn?`<p style="margin-top:10px">${btn}</p>`:''}${balMsg?`<p class="result ${balMsg.ok?'ok':'bad'}" role="status">${esc(balMsg.text)}</p>`:''}</section>`;
 }
 function offPeakList(){
   const L=S.offPeakDays||[];if(!L.length)return '';
@@ -426,7 +427,7 @@ function settingsTab(){
   <p style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap"><button class="btn" id="tgBtn" type="button" ${busy?'disabled':''}>ส่งข้อความทดสอบ</button><button class="btn" id="tgCmd" type="button" ${busy?'disabled':''}>${st.telegramCommands?'ปิดการสั่งงานผ่านแชต':'เปิดการสั่งงานผ่านแชต'}</button></p>`:''}${tgMsg?`<p class="result ${tgMsg.ok?'ok':'bad'}" role="status">${esc(tgMsg.text)}</p>`:''}</section>
   ${window.DEMO_API?'':'<p style="margin:14px 0"><button class="link" id="logout">ออกจากระบบ</button></p>'}`;
 }
-let tgMsg=null,advOpen=false;
+let tgMsg=null,balMsg=null,advOpen=false;
 
 function render(){
   const body=tab==='plan'?planTab():tab==='log'?historyTab():settingsTab();
@@ -458,6 +459,9 @@ function wire(){
   on('learnBtn',()=>{if(!busy)doLearn()});
   if(tab==='log')wireEnergy();
   const adv=document.getElementById('adv');if(adv)adv.ontoggle=()=>{advOpen=adv.open};
+  const balAct=async(body,okText)=>{busy=true;balMsg=null;render();try{await api('/api/balance',body);balMsg={ok:true,text:okText};busy=false;await load()}catch(e){busy=false;if(e.message==='auth')return;balMsg={ok:false,text:e.message};render()}};
+  on('balNow',()=>{const el=document.getElementById('balNow');balAct({date:el.dataset.d},'ตั้งรอบชาร์จเต็มแล้ว ระบบจะปรับตาราง TOU ในรอบ 21:30 ของคืนก่อนวันนั้น')});
+  on('balCancel',()=>balAct({cancel:true},'ยกเลิกรอบที่สั่งเองแล้ว'));
   on('tgBtn',async()=>{busy=true;tgMsg=null;render();try{await api('/api/test-alert',{kind:'ping'});tgMsg={ok:true,text:'ส่งแล้ว เช็กใน Telegram'}}catch(e){if(e.message==='auth')return;tgMsg={ok:false,text:e.message}}busy=false;render()});
   on('tgCmd',async()=>{const en=!(S.status&&S.status.telegramCommands);busy=true;tgMsg=null;render();try{await api('/api/telegram/setup',{enable:en});tgMsg={ok:true,text:en?'เปิดแล้ว เช็กข้อความในแชต Telegram':'ปิดแล้ว บอทจะแจ้งเตือนอย่างเดียว'};busy=false;await load()}catch(e){if(e.message==='auth')return;tgMsg={ok:false,text:e.message};busy=false;render()}});
   on('geoBtn',()=>{

@@ -432,8 +432,11 @@ async function run(env, { trigger, manualTarget, nowMs = Date.now(), quiet = fal
 
     // รอบชาร์จเต็มเพื่อบาลานซ์เซลล์ (สัปดาห์ละครั้งในวันหยุด) และตารางปกติที่เก็บไว้เพื่อคืนค่าหลังวันนั้น
     const saved = await env.KV.get('balance:saved', 'json');
-    const balanceToday = !!cfg.balanceWeekly && isOffPeakDay(date, cfg)
-      && ((saved && saved.date === date) || balanceDue((await env.KV.get('hist', 'json')) || [], date, cfg));
+    // วันที่ผู้ใช้สั่งชาร์จเต็มเอง (ปุ่มในแอป) ใช้ได้แม้ปิดรอบอัตโนมัติ และหมดอายุเมื่อเลยวันนั้น
+    const force = await env.KV.get('balance:force');
+    if (force && force < date) await env.KV.delete('balance:force');
+    const balanceToday = isOffPeakDay(date, cfg)
+      && ((saved && saved.date === date) || force === date || balanceDue((await env.KV.get('hist', 'json')) || [], date, cfg));
     await withLock(env, async () => {
       const current = await deye.readTou();
       const opts = { base: saved && saved.items, balance: balanceToday };
@@ -522,23 +525,24 @@ function nextRunAt(nowMs) {
 }
 
 // รอบชาร์จเต็มเพื่อบาลานซ์: เต็มครั้งล่าสุด และวันหยุดถัดไปที่จะชาร์จเต็มถ้าแดดไม่เติมให้เต็มเองก่อน
-function balanceInfo(hist, cfg, fromDate, saved) {
+function balanceInfo(hist, cfg, fromDate, saved, force) {
   const lastFull = lastFullDay(hist || [], '9999-12-31');
-  let next = null;
-  if (cfg.balanceWeekly) {
+  let next = force && force >= fromDate ? force : null, nextOffPeak = null;
+  for (let i = 0; i < 21 && !nextOffPeak; i++) { const d = addDays(fromDate, i); if (isOffPeakDay(d, cfg)) nextOffPeak = d; }
+  if (cfg.balanceWeekly && !next) {
     for (let i = 0; i < 21 && !next; i++) {
       const d = addDays(fromDate, i);
       if (isOffPeakDay(d, cfg) && (!lastFull || lastFull < addDays(d, -6))) next = d;
     }
   }
-  return { enabled: !!cfg.balanceWeekly, lastFull, next, scheduled: saved ? saved.date : null };
+  return { enabled: !!cfg.balanceWeekly, lastFull, next, scheduled: saved ? saved.date : null, forced: force && force >= fromDate ? force : null, nextOffPeak };
 }
 
 async function buildState(env) {
   const cfg = await loadConfig(env);
   const nowMs = Date.now();
   const deye = new Deye(env);
-  const [live, log, override, tou, device, calib, hist, tgHook, balSaved] = await Promise.all([
+  const [live, log, override, tou, device, calib, hist, tgHook, balSaved, balForce] = await Promise.all([
     deye.latest().catch((e) => ({ error: e.message })),
     env.KV.get('log', 'json'),
     env.KV.get('override', 'json'),
@@ -548,6 +552,7 @@ async function buildState(env) {
     env.KV.get('hist', 'json'),
     env.KV.get('tg:webhook'),
     env.KV.get('balance:saved', 'json'),
+    env.KV.get('balance:force'),
   ]);
   let plans = [], forecastError = null;
   try {
@@ -557,7 +562,7 @@ async function buildState(env) {
   } catch (e) { forecastError = e.message; }
   return { cfg, plans, forecastError, live, log: log || [], override, tou, device, calib, histDays: (hist || []).map((d) => d.d), offPeakDays: upcomingOffPeak(localDate(nowMs), 120, cfg),
     daily: dailySummary(hist, cfg),
-    balance: balanceInfo(hist, cfg, planDate(nowMs), balSaved),
+    balance: balanceInfo(hist, cfg, planDate(nowMs), balSaved, balForce),
     status: {
       lastAuto: (log || []).find((l) => l.trigger === 'evening' || l.trigger === 'morning' || l.trigger === 'retry') || null,
       nextRun: nextRunAt(nowMs), telegram: Boolean(env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID), telegramCommands: Boolean(tgHook),
@@ -887,6 +892,16 @@ async function handleApi(req, env, path) {
     } catch (e) {
       return json({ ok: false, device, devices, error: String(e.message || e), code: e.code ?? null });
     }
+  }
+  if (path === '/api/balance') {
+    // สั่งชาร์จเต็มเพื่อบาลานซ์ในวันหยุดที่เลือก หรือยกเลิก
+    if (body.cancel) { await env.KV.delete('balance:force'); return json({ ok: true, forced: null }); }
+    const cfg = await loadConfig(env);
+    const from = planDate(Date.now()), date = String(body.date || '');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || date < from || date > addDays(from, 14)) return json({ error: 'เลือกวันภายใน 14 วันข้างหน้า' }, 400);
+    if (!isOffPeakDay(date, cfg)) return json({ error: 'วันนั้นมีช่วงราคา Peak ชาร์จเต็มได้เฉพาะวันหยุดที่ไฟราคา Off-Peak ทั้งวัน' }, 400);
+    await env.KV.put('balance:force', date, { expirationTtl: 16 * 86400 });
+    return json({ ok: true, forced: date });
   }
   if (path === '/api/tou/refresh') {
     const deye = new Deye(env);

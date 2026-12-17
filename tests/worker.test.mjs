@@ -960,3 +960,35 @@ test('ปิดรอบชาร์จเต็มในหน้าตั้�
   const st = await (await worker.fetch(req('/api/state', { headers: { cookie } }), env)).json();
   assert.equal(st.balance.enabled, true);
 });
+
+test('สั่งชาร์จเต็มเอง: บังคับวันเสาร์แม้สัปดาห์นั้นแบตเคยเต็มแล้ว และหมดอายุเมื่อเลยวัน', async () => {
+  const { mock, env } = await setup({ k: 0.95, tou: defaultTou(30) });
+  await env.KV.put('hist', JSON.stringify([fullDay('2026-11-19')]));
+  await env.KV.put('balance:force', '2026-11-21');
+  const e = await T.run(env, { trigger: 'evening', nowMs: FRI_EVE_FOR_SAT });
+  assert.ok(e.balance, JSON.stringify(e));
+  assert.equal(mock.tou.find((x) => x.time === '12:00').enableGridCharge, true);
+  mock.socFull = true;
+  await T.run(env, { trigger: 'evening', nowMs: SAT_EVE_FOR_SUN });
+  await T.run(env, { trigger: 'evening', nowMs: SUN_EVE_FOR_MON });
+  assert.equal(await env.KV.get('balance:force'), null);
+  assert.equal(mock.tou.find((x) => x.time === '12:00').enableGridCharge, false);
+});
+
+test('ปุ่มชาร์จเต็ม: รับเฉพาะวันหยุดใน 14 วันข้างหน้า และยกเลิกได้', async () => {
+  const { env } = await setup({ k: 0.95 });
+  const cookie = await login(env);
+  const realNow = Date.now; Date.now = () => EVENING; // พฤหัส 19 พ.ย. 21:30
+  try {
+    const bad = await worker.fetch(post('/api/balance', { date: '2026-11-20' }, { cookie }), env);
+    assert.equal(bad.status, 400); assert.match((await bad.json()).error, /Off-Peak/);
+    assert.equal((await worker.fetch(post('/api/balance', { date: '2026-12-26' }, { cookie }), env)).status, 400);
+    const ok = await (await worker.fetch(post('/api/balance', { date: '2026-11-21' }, { cookie }), env)).json();
+    assert.equal(ok.forced, '2026-11-21'); assert.equal(await env.KV.get('balance:force'), '2026-11-21');
+    const st = await (await worker.fetch(req('/api/state', { headers: { cookie } }), env)).json();
+    assert.equal(st.balance.forced, '2026-11-21'); assert.equal(st.balance.next, '2026-11-21'); assert.equal(st.balance.nextOffPeak, '2026-11-21');
+    await worker.fetch(post('/api/balance', { cancel: true }, { cookie }), env);
+    assert.equal(await env.KV.get('balance:force'), null);
+  } finally { Date.now = realNow; }
+  assert.equal((await worker.fetch(post('/api/balance', { date: '2026-11-21' }), env)).status, 401);
+});
