@@ -61,6 +61,7 @@ button,input,textarea{font:inherit;color:inherit}
 .btn:disabled{opacity:.55;cursor:wait}
 .link{background:none;border:0;padding:4px 0;color:var(--grid);font-weight:500;text-decoration:underline;text-underline-offset:3px;cursor:pointer}
 .hint{font-size:14px;color:var(--ink2);margin-top:6px}
+.chk{display:flex;gap:10px;align-items:flex-start;font-size:15px;line-height:1.5;cursor:pointer}.chk input{width:20px;height:20px;margin-top:2px;flex:none;accent-color:var(--ok)}
 .result{font-size:14.5px;font-weight:500;margin-top:8px}
 .result.ok{color:var(--ok)}.result.bad{color:var(--danger)}
 
@@ -385,11 +386,18 @@ function historyTab(){
   S.log.filter(l=>l.ts>=since&&(l.status==='applied'||l.status==='unchanged')&&typeof l.savingBaht==='number').forEach(l=>{if(!(l.date in byDate))byDate[l.date]=l.savingBaht});
   const vals=Object.values(byDate),total=vals.reduce((a,b)=>a+b,0);
   const items=S.log.map(l=>`<li><div class="l1"><span>${esc(fmt(l.date,{weekday:'short',day:'numeric',month:'short'}))}${typeof l.target==='number'?` เป้า ${l.target}%`:''}</span><span class="st-${esc(l.status)}">${esc(ST[l.status]||l.status)}</span></div>
-   <div class="l2">${esc(TR[l.trigger]||'')} ${esc(fmtTs(l.ts))}${l.sky?` ${esc(l.sky)}`:''}${typeof l.pvKwh==='number'?` คาดผลิต ${n1(l.pvKwh)} kWh`:''}${typeof l.actualPvKwh==='number'?` ผลิตจริง ${n1(l.actualPvKwh)} kWh`:''}</div>${Array.isArray(l.capped)?`<div class="l2">แบตเต็มช่วง ${l.capped[0]}:00–${l.capped[1]+1}:00 แผงจึงลดกำลังลงเท่าที่บ้านใช้ ผลิตจริงจึงต่ำกว่าที่แผงทำได้</div>`:''}${l.msg?`<div class="l2 st-failed">${esc(l.msg)}</div>`:''}${l.attempts>1?`<div class="l2">ลองแล้ว ${l.attempts} ครั้ง${l.lastTry?` ล่าสุด ${esc(fmtTs(l.lastTry))}`:''}</div>`:''}${l.note?`<div class="l2">${esc(l.note)}</div>`:''}${l.learnError?`<div class="l2">เก็บข้อมูลจริงไม่สำเร็จ: ${esc(l.learnError)}</div>`:''}</li>`).join('');
+   <div class="l2">${esc(TR[l.trigger]||'')} ${esc(fmtTs(l.ts))}${l.sky?` ${esc(l.sky)}`:''}${typeof l.pvKwh==='number'?` คาดผลิต ${n1(l.pvKwh)} kWh`:''}${typeof l.actualPvKwh==='number'?` ผลิตจริง ${n1(l.actualPvKwh)} kWh`:''}</div>${l.balance?`<div class="l2">วันชาร์จเต็มเพื่อบาลานซ์เซลล์${typeof l.balance.fullHours==='number'?(l.balance.fullHours>=2?`: แบตเต็ม ${l.balance.fullHours} ชั่วโมง`:': แบตเต็มไม่ถึง 2 ชั่วโมง จะลองวันหยุดถัดไป'):''}</div>`:''}${Array.isArray(l.capped)?`<div class="l2">แบตเต็มช่วง ${l.capped[0]}:00–${l.capped[1]+1}:00 แผงจึงลดกำลังลงเท่าที่บ้านใช้ ผลิตจริงจึงต่ำกว่าที่แผงทำได้</div>`:''}${l.msg?`<div class="l2 st-failed">${esc(l.msg)}</div>`:''}${l.attempts>1?`<div class="l2">ลองแล้ว ${l.attempts} ครั้ง${l.lastTry?` ล่าสุด ${esc(fmtTs(l.lastTry))}`:''}</div>`:''}${l.note?`<div class="l2">${esc(l.note)}</div>`:''}${l.learnError?`<div class="l2">เก็บข้อมูลจริงไม่สำเร็จ: ${esc(l.learnError)}</div>`:''}</li>`).join('');
   return energyHtml()+`<section class="block"><h2>ประหยัดโดยประมาณ 30 วัน</h2><p class="sum">${n0(total)}<small>บาท</small></p><p class="muted">เทียบกับตั้งเป้า ${S.cfg.baselineTarget}% ตายตัว จาก ${vals.length} วันที่ระบบตั้งค่าจริง</p></section>
   <section class="block"><h2>ประวัติการทำงาน</h2>${items?`<ul class="log">${items}</ul>`:'<p class="muted">ระบบจะเริ่มบันทึกหลังรอบ 21:30 คืนนี้</p>'}</section>`;
 }
 
+function balanceBlock(){
+  const b=S.balance||{},c=S.cfg,d=x=>esc(fmt(x,{weekday:'short',day:'numeric',month:'short'}));
+  const st=!c.balanceWeekly?'ปิดอยู่':b.scheduled?`ตั้งไว้สำหรับ${d(b.scheduled)}`:b.next?`รอบถัดไป${d(b.next)} ถ้าแดดไม่เติมแบตจนเต็มเองก่อนหน้านั้น`:'ยังไม่ถึงรอบ';
+  return `<section class="block"><h2>ถนอมแบต</h2><label class="chk"><input type="checkbox" id="balW" ${c.balanceWeekly?'checked':''}> ชาร์จเต็ม 100% สัปดาห์ละครั้งในวันหยุด เพื่อให้ BMS บาลานซ์เซลล์</label>
+  <p class="hint">วันหยุดไฟราคา Off-Peak ทั้งวัน: เช้าเก็บไฟแดดไว้ในแบต บ่ายเติมจากสายช้า ๆ จนเต็ม ค้างไว้ถึง 17:00 แล้วใช้ไฟตามปกติ ถ้าสัปดาห์นั้นแบตเต็มจากแดดเองนาน 2 ชั่วโมงขึ้นไปแล้วจะข้ามให้</p>
+  <p class="hint">เต็มครั้งล่าสุด: ${b.lastFull?d(b.lastFull):'ยังไม่มีข้อมูล'} · ${st}</p></section>`;
+}
 function offPeakList(){
   const L=S.offPeakDays||[];if(!L.length)return '';
   const tag={pea:'ตามปฏิทิน PEA',rule:'วันหยุดราชการวันที่คงที่',user:'ที่คุณเพิ่ม'};
@@ -405,8 +413,9 @@ function settingsTab(){
   <p class="hint"><button type="button" class="link" id="geoBtn">ใช้ตำแหน่งปัจจุบันของมือถือ</button> กดตอนอยู่ที่บ้าน แล้วกดบันทึก</p></section>
   <section class="block"><h2>ค่าไฟ</h2><div class="fields">${F('peakBase','Peak','บาท/หน่วย')}${F('offPeakBase','Off-Peak','บาท/หน่วย')}${F('ft','ค่า Ft','บาท/หน่วย',{hint:'ปรับทุก 4 เดือน ระบบเตือนทาง Telegram'})}</div><p class="hint">รวม VAT 7% แล้ว: Peak ${S.peakPrice.toFixed(2)} บาท, Off-Peak ${S.offPeakPrice.toFixed(2)} บาท</p></section>
   <section class="block"><h2>วันหยุดเพิ่มเติม</h2><div class="f wide"><label for="hol">วันหยุดทางจันทรคติ บรรทัดละวัน (ปี-เดือน-วัน)</label><textarea id="hol" rows="3" placeholder="2027-05-20">${esc((c.holidays||[]).join('\n'))}</textarea><small>ระบบใช้ปฏิทิน Off-Peak ของ PEA ปี 2569 อยู่แล้ว ปีที่ PEA ยังไม่ประกาศ ใส่เฉพาะวันหยุดทางจันทรคติที่ตรงวันจันทร์–ศุกร์ ไม่ต้องใส่วันหยุดชดเชยหรือวันหยุดพิเศษตามมติ ครม. เพราะ PEA คิดเป็น Peak</small></div>${offPeakList()}</section>
+  ${balanceBlock()}
   <details class="adv" id="adv" ${advOpen?'open':''}><summary>ตั้งค่าขั้นสูง</summary>
-  <h3>แบตเตอรี่</h3><div class="fields">${F('capacityKwh','ความจุ','kWh')}${F('maxChargeA','กระแสชาร์จสูงสุด','A')}${F('floorSoc','SOC ต่ำสุดช่วง Peak','%',{hint:'ให้ตรงกับค่าในตาราง TOU'})}${F('minTarget','เป้าต่ำสุด','%',{hint:'ยิ่งต่ำ ยิ่งเหลือที่ให้แดดชาร์จ'})}${F('maxTarget','เป้าสูงสุด','%')}${F('baselineTarget','ค่าเดิมที่ใช้เทียบ','%',{hint:'ใช้คิดตัวเลขประหยัด'})}</div>
+  <h3>แบตเตอรี่</h3><div class="fields">${F('capacityKwh','ความจุ','kWh')}${F('maxChargeA','กระแสชาร์จสูงสุด','A')}${F('floorSoc','SOC ต่ำสุดช่วง Peak','%',{hint:'ให้ตรงกับค่าในตาราง TOU'})}${F('minTarget','เป้าต่ำสุด','%',{hint:'ยิ่งต่ำ ยิ่งเหลือที่ให้แดดชาร์จ'})}${F('maxTarget','เป้าสูงสุด','%')}${F('baselineTarget','ค่าเดิมที่ใช้เทียบ','%',{hint:'ใช้คิดตัวเลขประหยัด'})}${F('balanceChargeW','กำลังเติมจากสายวันชาร์จเต็ม','W',{hint:'ยิ่งต่ำยิ่งถนอมแบต 3000 W ≈ 60 A'})}</div>
   <h3>การคำนวณ</h3><div class="fields">${F('pr','ประสิทธิภาพรวม','0.4–1',{hint:learned?'ระบบปรับจากข้อมูลจริงให้แล้ว':'ทั่วไป 0.75–0.82'})}${F('wearCost','ค่าสึกหรอแบต','บาท/kWh')}${F('dayLoadKw','ไฟบ้าน 09:00–17:00','kW')}${F('eveningLoadKw','ไฟบ้าน 17:00–22:00','kW')}</div>
   <p class="hint">${learned?'ตอนนี้ระบบใช้ไฟบ้านรายชั่วโมงจากข้อมูลจริงแทนสองช่องไฟบ้าน':'สองช่องไฟบ้านใช้จนกว่าระบบจะมีข้อมูลจริงครบ 7 วันทำงาน'}</p></details>
   <div class="save"><button class="btn pri" ${busy?'disabled':''}>บันทึกการตั้งค่า</button></div>
@@ -468,9 +477,10 @@ function wire(){
   if(f)f.onsubmit=async e=>{e.preventDefault();
     const d={};new FormData(f).forEach((v,k)=>{if(k)d[k]=v});
     d.holidays=document.getElementById('hol').value.split(/\s+/).filter(Boolean);
+    const bw=document.getElementById('balW');if(bw)d.balanceWeekly=bw.checked;
     busy=true;render();
     try{const r=await api('/api/config',d);
-      const fixed=Object.keys(d).filter(k=>k!=='holidays'&&d[k]!==''&&r.cfg&&k in r.cfg&&typeof r.cfg[k]==='number'&&Math.abs(Number(d[k])-r.cfg[k])>1e-9);
+      const fixed=Object.keys(d).filter(k=>k!=='holidays'&&k!=='balanceWeekly'&&d[k]!==''&&r.cfg&&k in r.cfg&&typeof r.cfg[k]==='number'&&Math.abs(Number(d[k])-r.cfg[k])>1e-9);
       const lab=k=>{const el=document.querySelector(`label[for="f_${k}"]`);return el?el.textContent.replace(/\s*\(.*\)$/,''):k};
       flash={ok:true,text:fixed.length?`บันทึกแล้ว ระบบปรับ ${fixed.map(lab).join(', ')} ให้อยู่ในช่วงที่ใช้ได้`:'บันทึกการตั้งค่าแล้ว'};busy=false;await load()}
     catch(err){busy=false;if(err.message!=='auth'){flash={ok:false,text:err.message};render()}}};

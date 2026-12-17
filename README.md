@@ -14,10 +14,11 @@
 ## ทำอะไรได้
 
 - **วางแผนเองทุกคืน 21:30** และทบทวนอีกรอบ 05:00 แล้วแก้ค่า SOC ในตาราง TOU ของ Inverter ผ่าน Deye Cloud OpenAPI
-- **ใช้พยากรณ์ 3 แหล่ง** (ECMWF, GFS, ICON จาก Open-Meteo) แล้วเผื่อกรณีแดดน้อยกว่าคาด
+- **ใช้พยากรณ์ 2 แหล่ง** (ECMWF และ ICON จาก Open-Meteo) แล้วเผื่อกรณีแดดน้อยกว่าคาด ทดสอบย้อนหลัง 40 วันกับข้อมูลจริงแล้ว GFS คลาดมากกว่าจึงไม่ใช้
 - **เรียนรู้จากข้อมูลจริงของบ้าน:** เทียบผลผลิตจริงกับพยากรณ์ และใช้ไฟบ้านรายชั่วโมงจากของจริง
 - **เน้นใช้แดดก่อน:** ถ้าเป้าต่ำกว่าแพงขึ้นไม่เกิน 1 บาท จะเลือกเป้าที่ต่ำกว่า
 - **รู้วันหยุด Off-Peak** ตามปฏิทินของ PEA
+- **ถนอมแบต:** ถ้าสัปดาห์นั้นแบตไม่เต็มจากแดดเองนาน 2 ชั่วโมงขึ้นไป จะชาร์จเต็ม 100% ในวันหยุด (ไฟราคา Off-Peak ทั้งวัน) เพื่อให้ BMS บาลานซ์เซลล์ ใช้แดดก่อนแล้วเติมจากสายช้า ๆ ช่วงบ่าย ปิดได้ในหน้าตั้งค่า
 - **ตรวจผลทุกครั้ง:** อ่านค่ากลับจาก Inverter ทุกครั้งที่เขียน ถ้าไม่ตรงจะแจ้งเตือน
 - **แจ้งเตือนและสั่งงานผ่าน Telegram:** ดูสถานะ ดูแผน หรือตั้งเป้าชาร์จ (มีปุ่มยืนยัน)
 - **หน้าเว็บสำหรับมือถือ:** ติดตั้งเป็นแอปบนหน้าจอโฮมได้ มีโหมดมืด และมีรหัสผ่านป้องกัน
@@ -76,4 +77,4 @@ node --test tests/worker.test.mjs    # ทดสอบหน่วย ไม่�
 
 ## English summary
 
-A Cloudflare Worker that reads tomorrow's solar forecast (ECMWF, GFS and ICON via Open-Meteo), learns your home's real PV yield and hourly load from Deye Cloud history, and sets the grid-charge SOC in your Deye hybrid inverter's TOU table every night. Sunny days leave room for solar; cloudy days buy cheap off-peak energy. Built for Thai TOU tariffs (PEA holiday calendar). Includes a mobile web UI, Telegram alerts and chat commands, and 66 unit tests (`node --test tests/worker.test.mjs`, no dependencies). Contributions welcome; see CONTRIBUTING.md. MIT licensed.
+A Cloudflare Worker that reads tomorrow's solar forecast (ECMWF and ICON via Open-Meteo), learns your home's real PV yield and hourly load from Deye Cloud history, and sets the grid-charge SOC in your Deye hybrid inverter's TOU table every night. Sunny days leave room for solar; cloudy days buy cheap off-peak energy. Once a week, on an all-day off-peak holiday, it tops the battery up to 100% for BMS cell balancing if solar has not done so. Built for Thai TOU tariffs (PEA holiday calendar). Includes a mobile web UI, Telegram alerts and chat commands, and 94 unit tests (`node --test tests/worker.test.mjs`, no dependencies). Contributions welcome; see CONTRIBUTING.md. MIT licensed.

@@ -291,9 +291,12 @@ test('รอบ 21:30 เรียนรู้จากข้อมูลจร�
   for (let i = 25; i >= 1; i--) days.push(new Date(EVENING - i * 86400e3 + 7 * 3600e3).toISOString().slice(0, 10));
   assert.equal((await worker.fetch(post('/api/learn', { date: days[0] }), env)).status, 401);
   const cookie = await login(env);
-  for (const d of days) assert.equal((await worker.fetch(post('/api/learn', { date: d }, { cookie }), env)).status, 200);
-  const realToday = new Date(Date.now() + 7 * 3600e3).toISOString().slice(0, 10);
-  assert.equal((await worker.fetch(post('/api/learn', { date: realToday }, { cookie }), env)).status, 400); // วันนี้ยังไม่จบ ต้องรอรอบ 21:30
+  // ช่วงที่ /api/learn รับคือ 45 วันก่อน "วันนี้" จึงตรึงนาฬิกาไว้ที่วันทดสอบ ไม่ให้ผลขึ้นกับวันที่รันจริง
+  const realNow = Date.now; Date.now = () => EVENING;
+  try {
+    for (const d of days) assert.equal((await worker.fetch(post('/api/learn', { date: d }, { cookie }), env)).status, 200);
+    assert.equal((await worker.fetch(post('/api/learn', { date: '2026-11-19' }, { cookie }), env)).status, 400); // วันนี้ยังไม่จบ ต้องรอรอบ 21:30
+  } finally { Date.now = realNow; }
   const e = await T.run(env, { trigger: 'evening', nowMs: EVENING });
   const calib = await env.KV.get('calib', 'json');
   assert.ok(calib && calib.models.ecmwf_ifs025 && calib.load, JSON.stringify(calib).slice(0, 200));
@@ -857,4 +860,103 @@ test('เก็บข้อมูลย้อนหลังรายวัน: 
   assert.equal(r.ok, true); assert.ok(Array.isArray(r.capped));
   const e = (await env.KV.get('log', 'json')).find((l) => l.date === d);
   assert.equal(typeof e.actualPvKwh, 'number'); assert.ok(Array.isArray(e.capped));
+});
+
+// ── รอบชาร์จเต็มเพื่อบาลานซ์เซลล์ ─────────────────────────────
+const SAT_EVE_FOR_SUN = Date.parse('2026-11-21T14:30:00Z');
+const SUN_EVE_FOR_MON = Date.parse('2026-11-22T14:30:00Z');
+const SAT_MORNING = Date.parse('2026-11-20T22:00:00Z');
+const fullDay = (d, hours = 3) => { const smax = Array(24).fill(60); for (let h = 12; h < 12 + hours; h++) smax[h] = 100; return { d, pv: Array(24).fill(1), ld: Array(24).fill(1), chg: Array(24).fill(0), buy: Array(24).fill(0), smax, n: Array(24).fill(12) }; };
+
+test('ถึงรอบชาร์จเต็ม: เฉพาะวันหยุด และข้ามถ้า 6 วันก่อนหน้าแบตเต็มนานพอแล้ว', () => {
+  const cfg = T.sanitizeConfig({});
+  assert.equal(cfg.balanceWeekly, true);
+  assert.equal(T.balanceDue([], '2026-11-21', cfg), true); // เสาร์
+  assert.equal(T.balanceDue([], '2026-11-20', cfg), false); // ศุกร์
+  assert.equal(T.balanceDue([fullDay('2026-11-18')], '2026-11-21', cfg), false);
+  assert.equal(T.balanceDue([fullDay('2026-11-18', 1)], '2026-11-21', cfg), true); // เต็มแค่ชั่วโมงเดียว ไม่พอ
+  assert.equal(T.balanceDue([fullDay('2026-11-14')], '2026-11-21', cfg), true); // เกิน 6 วันแล้ว
+  assert.equal(T.balanceDue([], '2026-11-21', T.sanitizeConfig({ balanceWeekly: false })), false);
+  assert.equal(T.lastFullDay([fullDay('2026-11-10'), fullDay('2026-11-18')], '2026-11-21'), '2026-11-18');
+});
+
+test('คืนวันศุกร์: ตั้งตารางวันเสาร์ให้ชาร์จเต็ม เก็บแดดตอนเช้า เติมจากสายช้า ๆ ตอนบ่าย และเก็บตารางเดิมไว้', async () => {
+  const { mock, env } = await setup({ k: 0.95, tou: defaultTou(30) });
+  const before = JSON.parse(JSON.stringify(mock.tou));
+  const e = await T.run(env, { trigger: 'evening', nowMs: FRI_EVE_FOR_SAT });
+  assert.equal(e.status, 'applied', e.msg); assert.ok(e.balance);
+  const w = mock.writes.at(-1).timeUseSettingItems;
+  const row = (t) => w.find((x) => x.time === t);
+  assert.equal(row('09:00').soc, 100); assert.equal(row('09:00').enableGridCharge, false);
+  assert.equal(row('12:00').soc, 100); assert.equal(row('12:00').enableGridCharge, true); assert.equal(row('12:00').power, 3000);
+  assert.equal(row('17:00').soc, 20); assert.equal(row('17:00').enableGridCharge, false);
+  const saved = await env.KV.get('balance:saved', 'json');
+  assert.equal(saved.date, '2026-11-21'); assert.deepEqual(saved.items, before);
+  assert.match(mock.telegram.at(-1), /บาลานซ์เซลล์/);
+});
+
+test('เช้าวันชาร์จเต็ม: รอบ 05:00 คงตารางชาร์จเต็มไว้ ไม่คืนค่า', async () => {
+  const { mock, env } = await setup({ k: 0.95, tou: defaultTou(30) });
+  await T.run(env, { trigger: 'evening', nowMs: FRI_EVE_FOR_SAT });
+  const n = mock.writes.length;
+  const m = await T.run(env, { trigger: 'morning', nowMs: SAT_MORNING });
+  assert.notEqual(m.status, 'failed', m.msg); assert.ok(m.balance);
+  assert.equal(mock.writes.length, n);
+  assert.equal(mock.tou.find((x) => x.time === '12:00').enableGridCharge, true);
+});
+
+test('วันชาร์จเต็มแบตเต็มแล้ว: คืนวันเสาร์คืนตารางเดิมให้วันอาทิตย์ และบันทึกว่าเต็มกี่ชั่วโมง', async () => {
+  const { mock, env } = await setup({ k: 0.95, tou: defaultTou(30) });
+  const before = JSON.parse(JSON.stringify(mock.tou));
+  await T.run(env, { trigger: 'evening', nowMs: FRI_EVE_FOR_SAT });
+  mock.socFull = true; // วันเสาร์แบตเต็มทั้งวัน
+  const e = await T.run(env, { trigger: 'evening', nowMs: SAT_EVE_FOR_SUN });
+  assert.notEqual(e.status, 'failed', e.msg); assert.equal(e.balance, undefined);
+  const now = mock.tou.map((x) => [x.time, x.soc, x.enableGridCharge]);
+  assert.deepEqual(now.filter(([t]) => t !== '00:00' && t !== '22:00'), before.map((x) => [x.time, x.soc, x.enableGridCharge]).filter(([t]) => t !== '00:00' && t !== '22:00'));
+  assert.equal(await env.KV.get('balance:saved'), null);
+  const sat = (await env.KV.get('log', 'json')).find((l) => l.date === '2026-11-21' && l.balance);
+  assert.ok(sat.balance.fullHours >= 2, JSON.stringify(sat.balance));
+});
+
+test('วันเสาร์แบตไม่เต็ม: ลองชาร์จเต็มอีกวันอาทิตย์ แล้วคืนตารางเดิมก่อนวันจันทร์', async () => {
+  const { mock, env } = await setup({ k: 0.95, tou: defaultTou(30) });
+  const before = JSON.parse(JSON.stringify(mock.tou));
+  await T.run(env, { trigger: 'evening', nowMs: FRI_EVE_FOR_SAT });
+  const sun = await T.run(env, { trigger: 'evening', nowMs: SAT_EVE_FOR_SUN });
+  assert.ok(sun.balance); assert.equal((await env.KV.get('balance:saved', 'json')).date, '2026-11-22');
+  assert.deepEqual((await env.KV.get('balance:saved', 'json')).items, before);
+  mock.socFull = true;
+  const mon = await T.run(env, { trigger: 'evening', nowMs: SUN_EVE_FOR_MON });
+  assert.equal(mon.balance, undefined);
+  assert.equal(mock.tou.find((x) => x.time === '12:00').enableGridCharge, false);
+  assert.equal(await env.KV.get('balance:saved'), null);
+});
+
+test('คืนตารางก่อนวันทำงานไม่สำเร็จ: แจ้งทันทีว่าต้องปิดการชาร์จจากสายช่วงบ่ายเอง แม้เป้ากลางคืนตรงแผน', async () => {
+  const { mock, env } = await setup({ k: 0.95, tou: defaultTou(20) });
+  await T.run(env, { trigger: 'evening', nowMs: FRI_EVE_FOR_SAT });
+  await T.run(env, { trigger: 'evening', nowMs: SAT_EVE_FOR_SUN });
+  mock.deviceMissing = 999;
+  await env.KV.put('deye:tou', JSON.stringify({ items: mock.tou, at: 1 }));
+  const n = mock.telegram.length;
+  const mon = await T.run(env, { trigger: 'evening', nowMs: SUN_EVE_FOR_MON });
+  assert.equal(mon.status, 'failed'); assert.equal(mon.note, undefined);
+  assert.equal(mock.telegram.length, n + 1);
+  assert.match(mock.telegram.at(-1), /ปิด Grid Charge ช่วงนั้นเอง/);
+  assert.match(mock.telegram.at(-1), /12:00/);
+});
+
+test('ปิดรอบชาร์จเต็มในหน้าตั้งค่า: คืนวันศุกร์ไม่แตะช่วงกลางวัน', async () => {
+  const { mock, env } = await setup({ k: 0.95, tou: defaultTou(30) }, { mode: 'auto', balanceWeekly: false });
+  const e = await T.run(env, { trigger: 'evening', nowMs: FRI_EVE_FOR_SAT });
+  assert.equal(e.balance, undefined);
+  assert.ok(mock.tou.every((x) => x.time === '00:00' || x.time === '22:00' || x.enableGridCharge === false));
+  const cookie = await login(env);
+  const html = await (await worker.fetch(req('/', { headers: { cookie } }), env)).text();
+  assert.match(html, /balanceBlock/);
+  const r = await (await worker.fetch(post('/api/config', { balanceWeekly: true }, { cookie }), env)).json();
+  assert.equal(r.cfg.balanceWeekly, true);
+  const st = await (await worker.fetch(req('/api/state', { headers: { cookie } }), env)).json();
+  assert.equal(st.balance.enabled, true);
 });

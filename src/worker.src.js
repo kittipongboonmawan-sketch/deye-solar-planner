@@ -281,6 +281,7 @@ async function markActual(env, date, rec) {
     if (l.date !== date) return;
     l.actualPvKwh = actual;
     if (capped) l.capped = capped; else delete l.capped;
+    if (l.balance) l.balance.fullHours = rec.smax.filter((x) => typeof x === 'number' && x >= 99).length;
     touched = true;
   });
   if (touched) await env.KV.put('log', JSON.stringify(log));
@@ -320,11 +321,13 @@ async function withLock(env, fn) {
 
 // ข้อความสรุปผลหนึ่งรอบ (ใช้ทั้งแจ้งเตือนและตอบในแชต)
 function runMessage(entry) {
-  const d = entry.date, head = entry.status === 'applied' ? `ตั้งเป้าชาร์จ ${entry.prev}% → ${entry.target}%`
+  const d = entry.date, head = entry.status === 'applied' && entry.prev !== entry.target ? `ตั้งเป้าชาร์จ ${entry.prev}% → ${entry.target}%`
+    : entry.status === 'applied' ? `ปรับตาราง TOU แล้ว เป้าชาร์จกลางคืน ${entry.target}%`
     : entry.status === 'observe' ? `โหมดดูอย่างเดียว: แผนแนะนำเป้า ${entry.target}% (ยังไม่ได้แก้ Inverter)`
     : `เป้าชาร์จ ${entry.target}% ตรงกับแผนอยู่แล้ว`;
   const pv = typeof entry.pvKwh === 'number' ? ` (${entry.sky}, คาดผลิต ${entry.pvKwh.toFixed(1)} kWh, ช่วง ${(entry.pvMin ?? entry.pvKwh).toFixed(0)}–${(entry.pvMax ?? entry.pvKwh).toFixed(0)} kWh)` : '';
-  return `${head} สำหรับ ${d}${pv}`;
+  const bal = entry.balance ? `\nวันนี้ไฟราคา Off-Peak ทั้งวัน จึงชาร์จแบตให้เต็ม 100% เพื่อบาลานซ์เซลล์: ตั้งแต่ ${entry.balance.holdFrom} เก็บไฟแดดไว้ในแบต ช่วง ${entry.balance.topUpFrom}–17:00 เติมจากสายช้า ๆ ${(entry.balance.chargeW / 1000).toFixed(1)} kW ถ้าแดดไม่พอ แล้วใช้ไฟจากแบตตามปกติหลัง 17:00` : '';
+  return `${head} สำหรับ ${d}${pv}${bal}`;
 }
 
 // ช่วงของแผน: ช่วงค่ำ (21:30 จนถึงตี 4) ตั้งเป้าของคืนนี้ ช่วงเช้า (05:00–09:00) ปรับเป้าก่อนหมด Off-Peak
@@ -353,8 +356,9 @@ const NEXT_TRY = {
   morning: 'ระบบจะลองใหม่เองทุก 15 นาทีตั้งแต่ 06:00 น. จนสำเร็จ ไม่ต้องทำอะไร สำเร็จแล้วจะแจ้งอีกครั้ง',
 };
 
-function failureMessage(entry, phase, known, manual) {
-  const next = manual ? '' : '\n' + NEXT_TRY[phase];
+function failureMessage(entry, phase, known, manual, restorePending) {
+  const next = (manual ? '' : '\n' + NEXT_TRY[phase])
+    + (restorePending ? `\nสำคัญ: ตาราง TOU ยังเป็นแบบชาร์จเต็มของวันหยุด (ช่วง ${restorePending} เปิดชาร์จจากสาย) ถ้าระบบแก้ไม่ทันก่อน ${restorePending} ให้ปิด Grid Charge ช่วงนั้นเองในแอป Deye` : '');
   const now = typeof known === 'number' ? `\nค่าใน Inverter ตอนนี้ ${known}% แผนคือ ${entry.target}%` : '';
   const head = isDeviceMissing(entry.msg)
     ? 'Deye: ส่งคำสั่งถึง Inverter ไม่ได้ชั่วคราว (Deye Cloud ตอบ device not found) ค่าเดิมใน Inverter ยังคงอยู่'
@@ -426,18 +430,29 @@ async function run(env, { trigger, manualTarget, nowMs = Date.now(), quiet = fal
       return entry;
     }
 
+    // รอบชาร์จเต็มเพื่อบาลานซ์เซลล์ (สัปดาห์ละครั้งในวันหยุด) และตารางปกติที่เก็บไว้เพื่อคืนค่าหลังวันนั้น
+    const saved = await env.KV.get('balance:saved', 'json');
+    const balanceToday = !!cfg.balanceWeekly && isOffPeakDay(date, cfg)
+      && ((saved && saved.date === date) || balanceDue((await env.KV.get('hist', 'json')) || [], date, cfg));
     await withLock(env, async () => {
       const current = await deye.readTou();
-      let prep = prepareTou(current, target, cfg);
+      const opts = { base: saved && saved.items, balance: balanceToday };
+      let prep = prepareTou(current, target, cfg, opts);
       if (phase === 'morning' && !manual && !(override && override.date === date)) {
         const t = morningTarget(target, prep.current, live ? live.soc : null, cfg);
-        prep = prepareTou(current, t, cfg);
+        prep = prepareTou(current, t, cfg, opts);
       }
       entry.target = prep.target;
       entry.prev = prep.current;
-      if (prep.current === prep.target) { entry.status = 'unchanged'; return; }
-      await deye.writeTou(prep.items);
-      entry.status = 'applied';
+      if (prep.balance && prep.balance.ok) entry.balance = { holdFrom: prep.balance.holdFrom, topUpFrom: prep.balance.topUpFrom, chargeW: cfg.balanceChargeW };
+      else if (prep.balance) entry.balanceSkipped = prep.balance.reason;
+      // เก็บตารางปกติไว้ก่อนเปลี่ยนเป็นแบบชาร์จเต็ม เพื่อคืนค่าได้แม้คลาวด์ขัดข้องกลางทาง
+      if (entry.balance && !(saved && saved.date === date)) {
+        await env.KV.put('balance:saved', JSON.stringify({ date, items: (saved && saved.items) || current, topUpFrom: prep.balance.topUpFrom }));
+      }
+      if (sameTou(current, prep.items)) entry.status = 'unchanged';
+      else { await deye.writeTou(prep.items); entry.status = 'applied'; }
+      if (!entry.balance && saved) await env.KV.delete('balance:saved');
     });
     const before = retry ? phaseEntry(await env.KV.get('log', 'json'), date, phase) : null;
     if (before && before.status === 'failed') entry.attempts = (before.attempts || 1) + 1;
@@ -455,7 +470,9 @@ async function run(env, { trigger, manualTarget, nowMs = Date.now(), quiet = fal
     let known = null;
     if (cfg && typeof entry.target === 'number') known = await lastKnownTarget(env, entry.target, cfg).catch(() => null);
     // ตั้งค่าไม่ได้ แต่ค่าที่อ่านจาก Inverter ล่าสุดตรงกับแผนอยู่แล้ว: ไม่กระทบค่าไฟ จึงไม่ปลุกผู้ใช้
-    const harmless = !manual && known === entry.target;
+    const savedBal = cfg ? await env.KV.get('balance:saved', 'json').catch(() => null) : null;
+    const restorePending = savedBal && savedBal.date !== date && !isOffPeakDay(date, cfg) ? (savedBal.topUpFrom || '12:00') : false;
+    const harmless = !manual && known === entry.target && !restorePending;
     if (harmless) entry.note = 'ค่าใน Inverter ตรงกับแผนอยู่แล้ว ไม่กระทบค่าไฟ';
     // รอบลองใหม่ที่ยังไม่สำเร็จ: นับจำนวนครั้งในรายการเดิม ไม่เพิ่มรายการใหม่
     const log = (await env.KV.get('log', 'json').catch(() => null)) || [];
@@ -470,21 +487,21 @@ async function run(env, { trigger, manualTarget, nowMs = Date.now(), quiet = fal
       await addLog(env, entry).catch(() => {});
     }
     entry.attempts = attempts;
-    if (!quiet) await failureAlerts(env, { entry, phase, date, known, harmless, manual, attempts, nowMs }).catch(() => {});
+    if (!quiet) await failureAlerts(env, { entry, phase, date, known, harmless, manual, attempts, nowMs, restorePending }).catch(() => {});
     return entry;
   }
 }
 
 // แจ้งเตือนเมื่อไม่สำเร็จ: กระทบค่าไฟแจ้งทันทีครั้งเดียวต่อช่วง, ไม่กระทบค่าไฟแจ้งเมื่อลองแล้วเกิน 1 ชั่วโมง
-async function failureAlerts(env, { entry, phase, date, known, harmless, manual, attempts, nowMs }) {
-  if (manual) return void (await notify(env, failureMessage(entry, phase, known, true)));
+async function failureAlerts(env, { entry, phase, date, known, harmless, manual, attempts, nowMs, restorePending }) {
+  if (manual) return void (await notify(env, failureMessage(entry, phase, known, true, restorePending)));
   const key = alertKey(date, phase);
   if (!harmless) {
     if (!(await env.KV.get(key).catch(() => null))) {
       await env.KV.put(key, '1', { expirationTtl: 86400 }).catch(() => {});
-      await notify(env, failureMessage(entry, phase, known, false));
+      await notify(env, failureMessage(entry, phase, known, false, restorePending));
     } else if (phase === 'morning' && localHour(nowMs) === 8 && Number(bangkokNow(nowMs).slice(14, 16)) >= 45) {
-      await notify(env, `Deye: ยังตั้งค่าไม่สำเร็จ และกำลังจะหมดช่วง Off-Peak ระบบหยุดลองแล้ว\n${entry.msg}\nลองปิดเปิด Logger หรือเช็กในแอป Deye Cloud ว่า Inverter ออนไลน์`);
+      await notify(env, `Deye: ยังตั้งค่าไม่สำเร็จ และกำลังจะหมดช่วง Off-Peak ระบบหยุดลองแล้ว\n${entry.msg}\nลองปิดเปิด Logger หรือเช็กในแอป Deye Cloud ว่า Inverter ออนไลน์${restorePending ? `\nสำคัญ: ปิด Grid Charge ช่วง ${restorePending} ในแอป Deye เองก่อนถึงเวลานั้น ไม่อย่างนั้นแบตจะชาร์จจากสายในราคา Peak` : ''}`);
     }
     return;
   }
@@ -504,11 +521,24 @@ function nextRunAt(nowMs) {
   return slots.filter((t) => t > nowMs).sort((a, b) => a - b)[0];
 }
 
+// รอบชาร์จเต็มเพื่อบาลานซ์: เต็มครั้งล่าสุด และวันหยุดถัดไปที่จะชาร์จเต็มถ้าแดดไม่เติมให้เต็มเองก่อน
+function balanceInfo(hist, cfg, fromDate, saved) {
+  const lastFull = lastFullDay(hist || [], '9999-12-31');
+  let next = null;
+  if (cfg.balanceWeekly) {
+    for (let i = 0; i < 21 && !next; i++) {
+      const d = addDays(fromDate, i);
+      if (isOffPeakDay(d, cfg) && (!lastFull || lastFull < addDays(d, -6))) next = d;
+    }
+  }
+  return { enabled: !!cfg.balanceWeekly, lastFull, next, scheduled: saved ? saved.date : null };
+}
+
 async function buildState(env) {
   const cfg = await loadConfig(env);
   const nowMs = Date.now();
   const deye = new Deye(env);
-  const [live, log, override, tou, device, calib, hist, tgHook] = await Promise.all([
+  const [live, log, override, tou, device, calib, hist, tgHook, balSaved] = await Promise.all([
     deye.latest().catch((e) => ({ error: e.message })),
     env.KV.get('log', 'json'),
     env.KV.get('override', 'json'),
@@ -517,6 +547,7 @@ async function buildState(env) {
     env.KV.get('calib', 'json'),
     env.KV.get('hist', 'json'),
     env.KV.get('tg:webhook'),
+    env.KV.get('balance:saved', 'json'),
   ]);
   let plans = [], forecastError = null;
   try {
@@ -526,6 +557,7 @@ async function buildState(env) {
   } catch (e) { forecastError = e.message; }
   return { cfg, plans, forecastError, live, log: log || [], override, tou, device, calib, histDays: (hist || []).map((d) => d.d), offPeakDays: upcomingOffPeak(localDate(nowMs), 120, cfg),
     daily: dailySummary(hist, cfg),
+    balance: balanceInfo(hist, cfg, planDate(nowMs), balSaved),
     status: {
       lastAuto: (log || []).find((l) => l.trigger === 'evening' || l.trigger === 'morning' || l.trigger === 'retry') || null,
       nextRun: nextRunAt(nowMs), telegram: Boolean(env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID), telegramCommands: Boolean(tgHook),
@@ -898,5 +930,5 @@ export default {
       .catch((e) => notify(env, `Deye: ระบบขัดข้องระหว่างรอบอัตโนมัติ ค่าใน Inverter อาจยังไม่ถูกปรับ\n${String(e.message || e).slice(0, 200)}`)));
   },
 
-  __test: { parseCommand, tgSecret, runMessage, nextRunAt, dailySummary, checkPeaCalendar, upcomingOffPeak, learnStats, dayRecord, parsePrevRuns, expectedCost, DEFAULT_CONFIG, ftReminder, liveWarning, missedRunWarning, sanitizeConfig, parseForecast, computePlan, simulate, prepareTou, morningTarget, isOffPeakDay, planDate, sameTou, peakPrice, offPeakPrice, run },
+  __test: { parseCommand, tgSecret, runMessage, nextRunAt, dailySummary, checkPeaCalendar, upcomingOffPeak, learnStats, dayRecord, parsePrevRuns, expectedCost, DEFAULT_CONFIG, ftReminder, liveWarning, missedRunWarning, sanitizeConfig, parseForecast, computePlan, simulate, prepareTou, morningTarget, isOffPeakDay, planDate, sameTou, peakPrice, offPeakPrice, run, balanceDue, lastFullDay, balanceInfo },
 };

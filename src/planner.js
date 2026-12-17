@@ -12,6 +12,8 @@ const DEFAULT_CONFIG = {
   peakBase: 5.7982, offPeakBase: 2.6369, ft: 0.1623, wearCost: 0.5,
   peakStart: 9, peakEnd: 22,
   holidays: [],
+  balanceWeekly: true, // ชาร์จเต็มสัปดาห์ละครั้งในวันหยุดเพื่อให้ BMS บาลานซ์เซลล์
+  balanceChargeW: 3000, // กำลังเติมจากสายช่วงบ่ายของวันบาลานซ์ (W) ยิ่งต่ำยิ่งถนอมแบต
 };
 
 // [ค่าต่ำสุด, ค่าสูงสุด] ของค่าตัวเลขที่รับจากหน้าตั้งค่า
@@ -22,6 +24,7 @@ const CONFIG_LIMITS = {
   capacityKwh: [1, 200], floorSoc: [20, 60], minTarget: [20, 100], maxTarget: [20, 100], baselineTarget: [20, 100],
   maxChargeA: [5, 240], batteryV: [40, 60], roundTrip: [0.7, 1],
   peakBase: [0, 20], offPeakBase: [0, 20], ft: [-2, 5], wearCost: [0, 5],
+  balanceChargeW: [500, 10000],
 };
 
 // ปฏิทินวัน Off-Peak อัตรา TOU ตามประกาศ PEA (นอกจากเสาร์–อาทิตย์) แยกตามปี ค.ศ.
@@ -47,6 +50,7 @@ function sanitizeConfig(input, base = DEFAULT_CONFIG) {
     if (Number.isFinite(n)) out[key] = Math.min(hi, Math.max(lo, n));
   }
   if (src.mode === 'observe' || src.mode === 'auto') out.mode = src.mode;
+  if (typeof src.balanceWeekly === 'boolean') out.balanceWeekly = src.balanceWeekly;
   if (Array.isArray(src.holidays)) {
     out.holidays = [...new Set(src.holidays.map(String).map((s) => s.trim()).filter((s) => /^\d{4}-\d{2}-\d{2}$/.test(s)))].sort().slice(0, 60);
   }
@@ -389,15 +393,12 @@ function computePlan(day, cfg, startSocInput, calib) {
 }
 
 // ตรวจตาราง TOU ก่อนเขียน: แก้เฉพาะ SOC ของแถวที่เปิด Grid Charge
-function prepareTou(items, target, cfg) {
+function prepareTou(items, target, cfg, opts = {}) {
   if (!Array.isArray(items) || items.length !== 6) throw new Error('ตาราง TOU ต้องมี 6 ช่วงเวลา');
-  const mins = items.map((it) => {
-    const m = /^(\d{1,2}):(\d{2})/.exec(String(it.time || ''));
-    if (!m) throw new Error('อ่านเวลาในตาราง TOU ไม่ได้: ' + it.time);
-    return Number(m[1]) * 60 + Number(m[2]);
-  });
-  if (mins.filter((m, i) => mins[(i + 1) % 6] < m).length > 1) throw new Error('เวลาในตาราง TOU ไม่เรียงลำดับ');
-  const gridRows = items.map((it, i) => (it.enableGridCharge ? i : -1)).filter((i) => i >= 0);
+  const mins = touMinutes(items);
+  // base: ตารางปกติที่เก็บไว้ก่อนวันบาลานซ์ ใช้คืนค่าช่วงกลางวันให้เหมือนเดิม (ช่วงเวลาต้องตรงกัน)
+  const base = Array.isArray(opts.base) && opts.base.length === 6 && sameTimes(opts.base, items) ? opts.base : items;
+  const gridRows = base.map((it, i) => (it.enableGridCharge ? i : -1)).filter((i) => i >= 0);
   if (!gridRows.length) throw new Error('ไม่มีช่วงเวลาที่เปิด Grid Charge ในตาราง TOU');
   const pS = cfg.peakStart * 60, pE = cfg.peakEnd * 60;
   for (const i of gridRows) {
@@ -405,15 +406,59 @@ function prepareTou(items, target, cfg) {
     const dur = (mins[(i + 1) % 6] - start + 1440) % 1440; if (dur === 0) continue; const end = start + dur;
     const overlaps = (a, b) => start < b && end > a;
     if (overlaps(pS, pE) || overlaps(pS + 1440, pE + 1440)) {
-      throw new Error(`ช่วง ${items[i].time} เปิด Grid Charge คร่อมเวลา Peak จึงไม่แก้ค่าให้ กรุณาแก้ตาราง TOU ก่อน`);
+      throw new Error(`ช่วง ${base[i].time} เปิด Grid Charge คร่อมเวลา Peak จึงไม่แก้ค่าให้ กรุณาแก้ตาราง TOU ก่อน`);
     }
   }
   const safe = Math.min(100, Math.max(20, Math.round(target)));
-  return {
-    current: Math.max(...gridRows.map((i) => Number(items[i].soc) || 0)),
-    items: items.map((it) => (it.enableGridCharge ? { ...it, soc: safe } : { ...it })),
-    target: safe,
-  };
+  let out = base.map((it) => (it.enableGridCharge ? { ...it, soc: safe } : { ...it }));
+  let balance = null;
+  if (opts.balance) {
+    balance = balanceRows(out, mins, cfg);
+    if (balance.ok) out = balance.items;
+  }
+  const cur = items.map((it, i) => (gridRows.includes(i) ? Number(it.soc) || 0 : null)).filter((x) => x !== null);
+  return { current: Math.max(...cur), items: out, target: safe, balance };
+}
+
+function touMinutes(items) {
+  const mins = items.map((it) => {
+    const m = /^(\d{1,2}):(\d{2})/.exec(String(it.time || ''));
+    if (!m) throw new Error('อ่านเวลาในตาราง TOU ไม่ได้: ' + it.time);
+    return Number(m[1]) * 60 + Number(m[2]);
+  });
+  if (mins.filter((m, i) => mins[(i + 1) % 6] < m).length > 1) throw new Error('เวลาในตาราง TOU ไม่เรียงลำดับ');
+  return mins;
+}
+
+const sameTimes = (a, b) => a.every((x, i) => String(x.time).slice(0, 5) === String(b[i].time).slice(0, 5));
+
+// วันบาลานซ์ (วันหยุดที่ไฟราคา Off-Peak ทั้งวัน): ช่วงกลางวันก่อน 17:00 ห้ามจ่ายไฟออกจากแบต (SOC 100)
+// ให้แดดเติมก่อน แล้วช่วงสุดท้ายก่อน 17:00 เปิดเติมจากสายด้วยกำลังต่ำจนเต็ม ค้างไว้ให้ BMS บาลานซ์ แล้วใช้ไฟช่วงค่ำตามปกติ
+function balanceRows(items, mins, cfg) {
+  const day = [];
+  for (let i = 0; i < 6; i++) if (mins[i] >= cfg.peakStart * 60 && mins[i] < 17 * 60) day.push(i);
+  if (!day.length) return { ok: false, reason: 'ตาราง TOU ไม่มีช่วงเวลาระหว่าง 09:00–17:00 จึงทำรอบชาร์จเต็มไม่ได้' };
+  const top = [...day].reverse().find((i) => mins[i] >= 12 * 60) ?? day[day.length - 1];
+  const out = items.map((it, i) => {
+    if (!day.includes(i)) return { ...it };
+    if (i === top) return { ...it, soc: 100, enableGridCharge: true, power: cfg.balanceChargeW };
+    return { ...it, soc: 100, enableGridCharge: false };
+  });
+  return { ok: true, items: out, holdFrom: items[day[0]].time, topUpFrom: items[top].time };
+}
+
+// วันที่แบตเต็ม (SOC ≥ 99%) อย่างน้อย 2 ชั่วโมง ล่าสุดก่อนวันที่กำหนด
+function lastFullDay(hist, before) {
+  const days = (hist || []).filter((d) => d.d < before && Array.isArray(d.smax))
+    .filter((d) => d.smax.filter((x) => typeof x === 'number' && x >= 99).length >= 2).map((d) => d.d).sort();
+  return days.length ? days[days.length - 1] : null;
+}
+
+// ถึงรอบชาร์จเต็มหรือยัง: เปิดใช้, เป็นวัน Off-Peak ทั้งวัน และ 6 วันก่อนหน้าแบตไม่เคยเต็มนานพอ
+function balanceDue(hist, date, cfg) {
+  if (!cfg.balanceWeekly || !isOffPeakDay(date, cfg)) return false;
+  const last = lastFullDay(hist, date);
+  return !last || last < addDays(date, -6);
 }
 
 // รอบเช้า: ไม่ลดเป้าต่ำกว่าไฟที่ซื้อเข้าแบตไปแล้ว

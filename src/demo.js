@@ -38,7 +38,7 @@
     const days = parseForecast(fakeForecast(), cfg, calib).filter((d) => d.date > bkk()).slice(0, 5);
     const soc = 38;
     return {
-      calib, histDays: [], offPeakDays: upcomingOffPeak(bkk(), 120, cfg),
+      calib, histDays: [], offPeakDays: upcomingOffPeak(bkk(), 120, cfg), balance: { enabled: true, lastFull: addDays(bkk(), -3), next: [1,2,3,4,5,6,7].map((i) => addDays(bkk(), i)).find((d) => new Date(d + 'T00:00:00Z').getUTCDay() === 6), scheduled: null },
       status: { lastAuto: log[0], nextRun: Date.now() + 5 * 3600e3, telegram: true, telegramCommands: true },
       daily: Array.from({ length: 14 }, (_, i) => {
         const d = addDays(bkk(), i - 14), k = [0.9, 0.8, 0.95, 0.5, 0.85, 0.9, 0.7, 0.92, 0.6, 0.88, 0.94, 0.75, 0.9, 0.82][i];
